@@ -1,0 +1,805 @@
+"""gpudyno — NVIDIA H200 SXM performance, sizing, and calibration CLI.
+
+Designed with a minimal, systems-engineering terminal interface (perf / nvidia-smi style):
+no banners, no decorative art, explicit units, honest error bounds, and provenance tags.
+"""
+
+from __future__ import annotations
+
+import json
+import statistics
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich import box
+from rich.console import Console
+from rich.table import Table
+
+from . import __version__
+from .advisor import MODEL_CATALOG, evaluate_workload_sizing, export_sizing_markdown
+from .analytical import (
+    SimResult,
+    analyze_kernel_source,
+    simulate_allreduce,
+    simulate_attention,
+    simulate_elementwise,
+    simulate_gemm,
+    simulate_moe,
+)
+from .cost_sim import run_cost_simulation
+from .database import (
+    DEFAULT_DB_PATH,
+    DEFAULT_OGPU_LEDGER,
+    DEFAULT_OKC_ROOT,
+    compute_noise_table,
+    connect_db,
+    db_stats,
+    ingest_all,
+)
+from .dryrun import dryrun_file
+from .hardware import H100_SXM, H200_SXM, SPECS
+from .ranker import evaluate_phase5_gate, evaluate_same_shape_ranking, kendall_tau_b, rank_source_files
+from .serving_sim import ServingSimConfig, simulate_serving_8xh200, translate_proxy_to_judge
+from .verifier import compare_against_receipt, write_verify_script
+
+app = typer.Typer(
+    name="gpudyno",
+    help="NVIDIA H200 SXM workload simulator, sizing tool, and bare-metal calibration suite.",
+    no_args_is_help=True,
+)
+predict_app = typer.Typer(help="Simulate an individual H200 SXM operator (gemm, attention, moe, elementwise, allreduce).")
+app.add_typer(predict_app, name="predict")
+
+console = Console(highlight=False)
+
+
+def _tbl(title: str | None = None) -> Table:
+    return Table(
+        title=title,
+        title_justify="left",
+        title_style="bold",
+        box=box.SIMPLE_HEAD,
+        header_style="dim",
+        pad_edge=False,
+        collapse_padding=True,
+    )
+
+
+def _open_db_if_exists(db_path: Path):
+    return connect_db(db_path) if db_path.exists() else None
+
+
+def _print_sim(res: SimResult, hw=H200_SXM, verbose: bool = False) -> None:
+    console.print(f"[bold]{res.op_name}[/bold]  [dim]({hw.name} | {res.calibration_source})[/dim]")
+    console.print(
+        f"  latency      {res.predicted_us:9.2f} us   [dim](95% CI {res.ci_low_us:.2f} .. {res.ci_high_us:.2f} us)[/dim]"
+    )
+    console.print(
+        f"  speed_of_lgt {res.sol_us:9.2f} us   [dim]({res.sol_efficiency*100:.1f}% of physical ceiling)[/dim]"
+    )
+    console.print(
+        f"  throughput   {res.achieved_tflops:9.1f} TF/s [dim](ceil {res.compute_ceiling_tflops:.0f})[/dim]  |  "
+        f"{res.achieved_tb_s:5.2f} TB/s [dim](size-matched ceil {res.hbm_ceiling_tb_s:.2f})[/dim]"
+    )
+    console.print(
+        f"  state        bottleneck={res.bottleneck}  wave_eff={res.wave_efficiency*100:.0f}%  "
+        f"l2_hit={res.l2_hit_rate*100:.0f}%  sm_clk={res.effective_clock_mhz:.0f}MHz"
+    )
+    if res.details:
+        det = "  ".join(f"{k}={v}" for k, v in res.details.items())
+        console.print(f"  config       [dim]{det}[/dim]")
+    if verbose and res.breakdown_us:
+        parts = "  ".join(f"{k}={v:.2f}us" for k, v in res.breakdown_us.items())
+        console.print(f"  breakdown    [dim]{parts}[/dim]")
+    for w in res.warnings:
+        console.print(f"  [yellow]warn[/yellow]         {w}")
+
+
+@app.command("size")
+def cmd_size(
+    model: str = typer.Option("llama-3-70b", "--model", "-m", help=f"Model ({', '.join(MODEL_CATALOG.keys())}) or custom"),
+    dtype: Optional[str] = typer.Option(None, "--dtype", help="bf16, fp8, or nvfp4"),
+    users: int = typer.Option(8, "--users", "-u", help="Concurrent users"),
+    context: int = typer.Option(8192, "--context", "-c", help="Context length (tokens)"),
+    hours: float = typer.Option(4.0, "--hours", help="Planned rental duration (hours)"),
+    params_b: Optional[float] = typer.Option(None, "--params-b", help="Parameter count in billions (custom model)"),
+    export: Optional[Path] = typer.Option(None, "--export", help="Write 1-page Markdown report"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compare GPU configs (H200, H100, A100, L40S) for VRAM fit, throughput, and cost."""
+    rep = evaluate_workload_sizing(
+        model_name=model, dtype=dtype, users=users, context_len=context, hours=hours, params_b=params_b,
+    )
+    if export is not None:
+        out = export_sizing_markdown(rep, export)
+        if not json_out:
+            console.print(f"[dim]wrote report -> {out.resolve()}[/dim]")
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+        return
+
+    console.print(
+        f"[bold]{rep.model.name} ({rep.dtype.upper()})[/bold]  "
+        f"[dim]users={rep.users}  ctx={rep.context_len:,}  duration={rep.hours:g}h  "
+        f"vram_req={rep.required_vram_gb:.1f}GB (weights={rep.weights_gb:.1f} kv={rep.kv_cache_gb:.1f} ovh={rep.overhead_gb:.1f})[/dim]"
+    )
+    t = _tbl()
+    t.add_column("CONFIG")
+    t.add_column("1-GPU FIT")
+    t.add_column("TOK/S/USER", justify="right")
+    t.add_column("TOTAL TOK/S", justify="right")
+    t.add_column("TTFT", justify="right")
+    t.add_column("$/HR", justify="right")
+    t.add_column(f"{rep.hours:g}H COST", justify="right")
+    t.add_column("$/1M TOK", justify="right")
+
+    for o in rep.options:
+        fit = "[green]FITS[/green]" if o.single_gpu_fits else f"[red]OOM (need {o.gpu_count}x)[/red]"
+        mark = "*" if o.gpu_key == rep.recommended.gpu_key else " "
+        t.add_row(
+            f"{mark} {o.gpu_count}x {o.gpu_key.upper():4s} ({o.total_vram_gb:3.0f}GB)",
+            fit,
+            f"{o.tok_s_per_user:5.1f}",
+            f"{o.total_tok_s:7,.0f}",
+            f"{o.ttft_ms:5,.0f} ms",
+            f"${o.cost_per_hr:5.2f}",
+            f"${o.total_run_cost:6.2f}",
+            f"${o.cost_per_1m_tokens:5.3f}",
+        )
+    console.print(t)
+    console.print(f"[bold]recommendation:[/bold] {rep.verdict}")
+
+
+@app.command("dryrun")
+def cmd_dryrun(
+    file: Path = typer.Argument(..., exists=True, help="Path to .py (PyTorch/Triton) or .cu/.ptx file"),
+    dtype: str = typer.Option("bf16", "--dtype"),
+    batch: Optional[int] = typer.Option(None, "--batch", "-b"),
+    seq: Optional[int] = typer.Option(None, "--seq"),
+    m: Optional[int] = typer.Option(None, "-m"),
+    n: Optional[int] = typer.Option(None, "-n"),
+    k: Optional[int] = typer.Option(None, "-k"),
+    steps: int = typer.Option(1000, "--steps"),
+    backward: bool = typer.Option(False, "--backward", help="Trace backward pass + AdamW optimizer memory"),
+    entry: Optional[str] = typer.Option(None, "--entry", help="Explicit function name to trace"),
+    ast_only: bool = typer.Option(False, "--ast-only", help="Skip FakeTensor execution and run AST scan only"),
+    fail_on_oom: bool = typer.Option(False, "--fail-on-oom", help="Exit with code 1 if workload OOMs H200"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """CPU dry-run of a PyTorch/Triton or CUDA/PTX file (FakeTensor trace, crash/OOM gate, fusion check, H200 time)."""
+    rep = dryrun_file(
+        file, dtype=dtype, batch=batch, seq=seq, m=m, n=n, k=k,
+        steps=steps, backward=backward, entry=entry, ast_only=ast_only,
+    )
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+        if rep.status == "CRASH_DETECTED" or (fail_on_oom and not rep.fits_h200):
+            raise typer.Exit(1)
+        return
+
+    status_color = "green" if rep.status == "OK" else "red"
+    entry_sfx = f" | entry={rep.entry_used}" if rep.entry_used else ""
+    console.print(
+        f"[bold]{Path(rep.file_path).name}[/bold]  "
+        f"[{status_color}]{rep.status}[/{status_color}]  "
+        f"[dim]({rep.file_kind} | {rep.trace_mode}{entry_sfx})[/dim]"
+    )
+
+    if rep.status == "CRASH_DETECTED":
+        console.print(f"  [red]crash[/red]        {rep.crash_type}: {rep.crash_message}")
+        if rep.crash_location:
+            console.print(f"  [dim]location[/dim]     {rep.crash_location}")
+        for note in rep.notes:
+            console.print(f"  [dim]note[/dim]         {note}")
+        raise typer.Exit(1)
+
+    h200_tag = "[green]OK[/green]" if rep.fits_h200 else "[red]OOM[/red]"
+    h100_tag = "[green]OK[/green]" if rep.fits_h100 else "[red]OOM[/red]"
+    console.print(
+        f"  est_step     {rep.total_us:9.1f} us   [dim](95% CI {rep.ci_low_us:.1f} .. {rep.ci_high_us:.1f} us)[/dim]"
+    )
+    vbrk = ""
+    if rep.vram_breakdown_gb:
+        vb = rep.vram_breakdown_gb
+        parts = [f"w={vb.get('weights', 0):.2f}", f"in={vb.get('inputs', 0):.2f}", f"act={vb.get('activations_peak', 0):.2f}"]
+        if vb.get("optimizer", 0) > 0:
+            parts.append(f"opt={vb['optimizer']:.2f}")
+        parts.append(f"ovh={vb.get('overhead', 0):.2f}")
+        vbrk = f"  [dim]({' '.join(parts)} GB)[/dim]"
+    console.print(
+        f"  est_vram     {rep.vram_gb:9.2f} GB   H200(141GB)={h200_tag}  H100(80GB)={h100_tag}{vbrk}"
+    )
+    console.print(
+        f"  est_cost     ${rep.est_cost_usd:8.4f}      [dim]({rep.steps:,} steps = {rep.est_run_seconds:.2f}s @ $4.54/hr)[/dim]"
+    )
+    console.print(f"  bottleneck   {rep.primary_bottleneck}")
+    if rep.sm90a_score is not None:
+        console.print(f"  sm90a_score  {rep.sm90a_score:.1f} / 100")
+    if rep.ptxas and rep.ptxas.get("compiled"):
+        console.print(
+            f"  ptxas        regs={rep.ptxas.get('registers_per_thread')}  "
+            f"smem={rep.ptxas.get('smem_bytes', 0)}B  spills={rep.ptxas.get('spill_bytes', 0)}B"
+        )
+
+    if rep.ops:
+        t = _tbl()
+        t.add_column("OP")
+        t.add_column("PRED (us)", justify="right")
+        t.add_column("SOL %", justify="right")
+        t.add_column("BOTTLENECK")
+        for o in rep.ops:
+            t.add_row(o.label, f"{o.sim.predicted_us:,.1f}", f"{o.sim.sol_efficiency*100:.0f}%", o.sim.bottleneck)
+        console.print(t)
+
+    for fopp in rep.fusion_opportunities:
+        console.print(
+            f"  [cyan]fusion[/cyan]       {len(fopp.op_labels)} unfused ops ({fopp.unfused_us:.1f}us -> ~{fopp.fused_us:.1f}us fused, "
+            f"save ~{fopp.saved_us:.1f}us via torch.compile / fused kernel)"
+        )
+    for h in rep.hazards:
+        console.print(f"  [yellow]trap[/yellow]         {h}")
+    for note in rep.notes:
+        console.print(f"  [dim]note[/dim]         {note}")
+    if fail_on_oom and not rep.fits_h200:
+        raise typer.Exit(1)
+
+
+@app.command("diff")
+def cmd_diff(
+    file_a: Path = typer.Argument(..., exists=True),
+    file_b: Path = typer.Argument(..., exists=True),
+    dtype: str = typer.Option("bf16", "--dtype"),
+    m: Optional[int] = typer.Option(None, "-m"),
+    n: Optional[int] = typer.Option(None, "-n"),
+    k: Optional[int] = typer.Option(None, "-k"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compare two candidate files on CPU with 6% H200 hardware noise-floor abstention."""
+    ra = dryrun_file(file_a, dtype=dtype, m=m, n=n, k=k)
+    rb = dryrun_file(file_b, dtype=dtype, m=m, n=n, k=k)
+    if ra.status == "CRASH_DETECTED" or rb.status == "CRASH_DETECTED":
+        verdict = "CRASH_DETECTED"
+        rel_diff = 0.0
+    else:
+        rel_diff = abs(ra.total_us - rb.total_us) / max(min(ra.total_us, rb.total_us), 1e-6)
+        abstain = rel_diff < H200_SXM.abstention_threshold
+        winner = file_a.name if ra.total_us < rb.total_us else file_b.name
+        verdict = "ABSTAIN" if abstain else f"PREFER {winner}"
+
+    if json_out:
+        typer.echo(
+            json.dumps(
+                {
+                    "a": {"file": file_a.name, "status": ra.status, "trace_mode": ra.trace_mode, "us": round(ra.total_us, 2)},
+                    "b": {"file": file_b.name, "status": rb.status, "trace_mode": rb.trace_mode, "us": round(rb.total_us, 2)},
+                    "delta_pct": round(rel_diff * 100.0, 2),
+                    "noise_floor_pct": H200_SXM.abstention_threshold * 100.0,
+                    "verdict": verdict,
+                },
+                indent=2,
+            )
+        )
+        return
+
+    console.print(f"  A  {file_a.name:30s}  {ra.total_us:9.2f} us  [dim]({ra.status} | {ra.trace_mode} | {ra.primary_bottleneck})[/dim]")
+    console.print(f"  B  {file_b.name:30s}  {rb.total_us:9.2f} us  [dim]({rb.status} | {rb.trace_mode} | {rb.primary_bottleneck})[/dim]")
+    if verdict == "CRASH_DETECTED":
+        console.print("  verdict      [red]CRASH_DETECTED[/red] — fix runtime error caught on CPU before comparing.")
+        raise typer.Exit(1)
+    console.print(f"  delta        {rel_diff*100:.2f}%  [dim](H200 noise-floor threshold: {H200_SXM.abstention_threshold*100:.0f}%)[/dim]")
+    if verdict == "ABSTAIN":
+        console.print("  verdict      [yellow]ABSTAIN[/yellow] — delta is inside H200 hardware noise; run paired A/B on real GPU.")
+    else:
+        console.print(f"  verdict      [green]{verdict}[/green] ({rel_diff*100:.1f}% predicted delta; safe to prune slower candidate offline).")
+
+
+@app.command("audit")
+def cmd_audit(
+    db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Honest calibration audit against real measured H200 data (cross-shape vs same-shape, gaps, noise floors, waste)."""
+    if not db_path.exists():
+        console.print("[red]error:[/red] calibration database not found. Run `gpudyno ingest` first.")
+        raise typer.Exit(1)
+
+    conn = connect_db(db_path)
+    stats = db_stats(db_path)
+    noise = compute_noise_table(conn)
+    gates = evaluate_phase5_gate(conn)
+    same_shape = evaluate_same_shape_ranking(conn)
+    cost_rep = run_cost_simulation(conn)
+
+    ub_rows = conn.execute(
+        "SELECT m, median_us FROM kernels WHERE source='serving_ubench_moe' AND m IS NOT NULL AND median_us > 0"
+    ).fetchall()
+    moe_apes: list[float] = []
+    moe_preds: list[float] = []
+    moe_meas: list[float] = []
+    for r in ub_rows:
+        sim = simulate_moe(
+            num_tokens=int(r["m"]), hidden_dim=8192, inter_dim=1536,
+            num_experts=256, top_k=8, ep_size=8, weight_dtype="nvfp4", routing="uniform", db=None,
+        )
+        meas = float(r["median_us"])
+        moe_preds.append(sim.predicted_us)
+        moe_meas.append(meas)
+        moe_apes.append(abs(sim.predicted_us - meas) / max(meas, 1e-6) * 100.0)
+    conn.close()
+
+    moe_med_ape = round(statistics.median(moe_apes), 1) if moe_apes else None
+    moe_tau = round(kendall_tau_b(moe_preds, moe_meas), 3) if len(moe_preds) >= 2 else None
+
+    payload = {
+        "records": stats,
+        "measured_noise_floors": noise,
+        "cross_shape_ordering": [vars(g) for g in gates],
+        "same_shape_candidate_ranking": [vars(s) for s in same_shape],
+        "uncalibrated_moe_ubench": {"n": len(ub_rows), "median_ape_pct": moe_med_ape, "kendall_tau": moe_tau},
+        "cloud_waste": {
+            "observed_gpu_spend_usd": round(cost_rep.combined_total_usd, 2),
+            "avoidable_usd": round(cost_rep.combined_avoidable_usd, 2),
+            "avoidable_pct": round(cost_rep.combined_avoidable_pct, 1),
+            "serving_boot_share_pct": cost_rep.serving_breakdown["arm_server_boots"]["pct"],
+        },
+    }
+    if json_out:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    console.print(f"[bold]gpudyno calibration audit[/bold]  [dim](db={db_path.name} | total_records={sum(stats.values()):,})[/dim]")
+    console.print(
+        f"  corpus       kernels={stats.get('kernels',0):,}  jobs={stats.get('jobs',0):,}  "
+        f"serving_rungs={stats.get('serving_rungs',0):,}  billing_rows={stats.get('billing_summary',0):,}"
+    )
+
+    console.print("\n[bold]1. Measured H200 Hardware Noise Floors (recomputed from raw runs)[/bold]")
+    console.print(f"  same_node_stock_cv       {noise.get('judge_stock_cv_pct')}")
+    console.print(f"  dense_gemm_trace_spread  {noise.get('dense_gemm_median_spread_pct')}%  [dim](p90-p10 / median)[/dim]")
+    console.print(f"  cross_container_cv       {noise.get('modal_cross_container_median_cv_pct')}%  [dim](slow cloud nodes lag ~10%)[/dim]")
+
+    console.print("\n[bold]2a. Cross-Shape Workload Ordering (different sizes/loads — physics sanity check)[/bold]")
+    t = _tbl()
+    t.add_column("WORKLOAD FAMILY")
+    t.add_column("SHAPES", justify="right")
+    t.add_column("TAU", justify="right")
+    t.add_column("METRIC")
+    t.add_column("STATUS")
+    for g in gates:
+        st = "[green]PASS[/green]" if g.gate_passed else "[red]FAIL[/red]"
+        t.add_row(g.problem, str(g.num_items), f"{g.kendall_tau:.3f}", f"confident_acc={g.pairwise_acc_confident:.1f}% (>=6% delta)", st)
+    console.print(t)
+
+    console.print("[bold]2b. Honest Calibration Gaps (Same-Shape Kernel Ranking & Uncalibrated MoE)[/bold]")
+    tg = _tbl()
+    tg.add_column("BENCHMARK GAP")
+    tg.add_column("PAIRS / N", justify="right")
+    tg.add_column("PHYSICS TAU", justify="right")
+    tg.add_column("WHY IT MISSES (30-DAY H200 TARGET)")
+    tg.add_column("STATUS")
+    for s in same_shape:
+        tg.add_row(
+            f"{s.problem} (same-shape)",
+            f"{s.total_pairs} pairs ({s.num_cases}x{s.candidates_per_case})",
+            f"{s.sol_physics_tau:.3f}",
+            f"spread={s.median_spread_pct:.1f}% within same shape; roofline constant -> needs PTX + residual ML",
+            "[yellow]GAP[/yellow]",
+        )
+    if moe_med_ape is not None:
+        tg.add_row(
+            "uncalibrated_moe_ubench",
+            f"n={len(ub_rows)}",
+            f"{moe_tau:.3f}",
+            f"median_ape={moe_med_ape:.1f}% on unseen MoE microbenchmarks -> needs residual model",
+            "[yellow]GAP[/yellow]",
+        )
+    console.print(tg)
+
+    console.print("[bold]3. Measured Cloud H200 Spend & Waste (Real Session Replay)[/bold]")
+    console.print(
+        f"  observed_spend   ${cost_rep.combined_total_usd:,.2f}  |  "
+        f"server_boots={cost_rep.serving_breakdown['arm_server_boots']['pct']:.1f}%  |  "
+        f"avoidable=${cost_rep.combined_avoidable_usd:,.2f} ({cost_rep.combined_avoidable_pct:.1f}%)"
+    )
+
+
+@app.command("whatif")
+def cmd_whatif(
+    scenario: str = typer.Option("all", "--scenario", "-s", help="all, hw-swap, lemon, fp8, splitk"),
+    fleet_gpus: int = typer.Option(8, "--fleet-gpus", help="GPU count for annualized $ impact"),
+    rate: float = typer.Option(4.54, "--rate"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Side-by-side hardware and kernel counterfactuals (H100 vs H200, power cap, FP8, Split-K)."""
+    pairs: list[tuple[str, str, SimResult, str, SimResult]] = []
+    if scenario in ("all", "hw-swap"):
+        pairs.append(("decode_gemv_16x4096x8192", "H100", simulate_gemm(16, 4096, 8192, "bf16", hw=H100_SXM), "H200", simulate_gemm(16, 4096, 8192, "bf16", hw=H200_SXM)))
+        pairs.append(("prefill_gemm_4096x4096x4096", "H100", simulate_gemm(4096, 4096, 4096, "bf16", hw=H100_SXM), "H200", simulate_gemm(4096, 4096, 4096, "bf16", hw=H200_SXM)))
+    if scenario in ("all", "lemon"):
+        pairs.append(("cloud_node_700w_vs_620w_slow", "700W_norm", simulate_gemm(4096, 4096, 4096, "bf16", power_limit_w=700, node_class="normal"), "620W_slow", simulate_gemm(4096, 4096, 4096, "bf16", power_limit_w=620, node_class="slow")))
+    if scenario in ("all", "fp8"):
+        pairs.append(("precision_4096x8192x8192", "BF16", simulate_gemm(4096, 8192, 8192, "bf16"), "FP8", simulate_gemm(4096, 8192, 8192, "fp8")))
+    if scenario in ("all", "splitk"):
+        pairs.append(("schedule_16x2048x8192", "splitK=1", simulate_gemm(16, 2048, 8192, "bf16", split_k=1), "splitK=4", simulate_gemm(16, 2048, 8192, "bf16", split_k=4)))
+
+    if json_out:
+        typer.echo(json.dumps([{"case": c, "base": b.to_dict(), "alt": a.to_dict(), "speedup": round(b.predicted_us / max(a.predicted_us, 1e-6), 3)} for c, _, b, _, a in pairs], indent=2))
+        return
+
+    annual_usd = fleet_gpus * rate * 24.0 * 365.0 * 0.70
+    t = _tbl(f"Counterfactuals ({fleet_gpus}x GPUs @ ${rate:.2f}/hr, 70% duty)")
+    t.add_column("SCENARIO")
+    t.add_column("BASE", justify="right")
+    t.add_column("ALT", justify="right")
+    t.add_column("SPEEDUP", justify="right")
+    t.add_column("ANNUAL DELTA", justify="right")
+    for case, bl, b, al, a in pairs:
+        sp = b.predicted_us / max(a.predicted_us, 1e-6)
+        delta_usd = annual_usd * (1.0 - a.predicted_us / max(b.predicted_us, 1e-6))
+        col = "green" if sp >= 1.02 else "red" if sp <= 0.98 else "dim"
+        t.add_row(
+            case,
+            f"{bl} {b.predicted_us:7.1f}us",
+            f"{al} {a.predicted_us:7.1f}us",
+            f"[{col}]{sp:5.2f}x[/{col}]",
+            f"[{col}]{delta_usd:+,.0f}/yr[/{col}]",
+        )
+    console.print(t)
+
+
+@predict_app.command("gemm")
+def cmd_predict_gemm(
+    m: int = typer.Option(..., "-m"),
+    n: int = typer.Option(..., "-n"),
+    k: int = typer.Option(..., "-k"),
+    dtype: str = typer.Option("bf16", "--dtype"),
+    batch: int = typer.Option(1, "--batch"),
+    graph: bool = typer.Option(True, "--graph/--eager"),
+    cold_l2: bool = typer.Option(True, "--cold-l2/--warm-l2"),
+    power_limit: float = typer.Option(700.0, "--power-limit"),
+    node_class: str = typer.Option("normal", "--node-class"),
+    gpu: str = typer.Option("h200", "--gpu"),
+    split_k: Optional[int] = typer.Option(None, "--split-k"),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+    json_out: bool = typer.Option(False, "--json"),
+    db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db", hidden=True),
+) -> None:
+    """Simulate a GEMM on H200 / H100 / A100 / L40S."""
+    hw = SPECS.get(gpu.lower(), H200_SXM)
+    db = _open_db_if_exists(db_path) if gpu.lower() == "h200" else None
+    res = simulate_gemm(
+        m=m, n=n, k=k, dtype=dtype, batch=batch, use_graph=graph, cold_l2=cold_l2,
+        power_limit_w=power_limit, node_class=node_class, split_k=split_k, hw=hw, db=db,
+    )
+    if db:
+        db.close()
+    if json_out:
+        typer.echo(json.dumps(res.to_dict(), indent=2))
+    else:
+        _print_sim(res, hw=hw, verbose=verbose)
+
+
+@predict_app.command("attention")
+def cmd_predict_attention(
+    batch: int = typer.Option(1, "-b", "--batch"),
+    q_len: int = typer.Option(1, "-q", "--q-len"),
+    kv_len: int = typer.Option(80000, "--kv-len"),
+    q_heads: int = typer.Option(32, "--q-heads"),
+    kv_heads: int = typer.Option(8, "--kv-heads"),
+    head_dim: int = typer.Option(128, "--head-dim"),
+    dtype: str = typer.Option("bf16", "--dtype"),
+    kv_dtype: str = typer.Option("fp8", "--kv-dtype"),
+    window: Optional[int] = typer.Option(None, "--window"),
+    power_limit: float = typer.Option(700.0, "--power-limit"),
+    node_class: str = typer.Option("normal", "--node-class"),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Simulate Decode, Verify, or Prefill Attention (FA3) on H200 SXM."""
+    res = simulate_attention(
+        batch=batch, q_len=q_len, kv_len=kv_len, n_q_heads=q_heads, n_kv_heads=kv_heads,
+        head_dim=head_dim, dtype=dtype, kv_dtype=kv_dtype, sliding_window=window,
+        power_limit_w=power_limit, node_class=node_class,
+    )
+    if json_out:
+        typer.echo(json.dumps(res.to_dict(), indent=2))
+    else:
+        _print_sim(res, verbose=verbose)
+
+
+@predict_app.command("moe")
+def cmd_predict_moe(
+    tokens: int = typer.Option(32, "-t", "--tokens"),
+    hidden: int = typer.Option(8192, "--hidden"),
+    inter: int = typer.Option(1536, "--inter"),
+    experts: int = typer.Option(256, "--experts"),
+    top_k: int = typer.Option(8, "--top-k"),
+    ep: int = typer.Option(8, "--ep"),
+    weight_dtype: str = typer.Option("nvfp4", "--weight-dtype"),
+    routing: str = typer.Option("real_skewed", "--routing"),
+    power_limit: float = typer.Option(700.0, "--power-limit"),
+    node_class: str = typer.Option("normal", "--node-class"),
+    verbose: bool = typer.Option(False, "-v", "--verbose"),
+    json_out: bool = typer.Option(False, "--json"),
+    db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db", hidden=True),
+) -> None:
+    """Simulate a fused MoE expert layer on H200 SXM."""
+    db = _open_db_if_exists(db_path)
+    res = simulate_moe(
+        num_tokens=tokens, hidden_dim=hidden, inter_dim=inter, num_experts=experts,
+        top_k=top_k, ep_size=ep, weight_dtype=weight_dtype, routing=routing,
+        power_limit_w=power_limit, node_class=node_class, db=db,
+    )
+    if db:
+        db.close()
+    if json_out:
+        typer.echo(json.dumps(res.to_dict(), indent=2))
+    else:
+        _print_sim(res, verbose=verbose)
+
+
+@predict_app.command("elementwise")
+def cmd_predict_elementwise(
+    bytes_read: int = typer.Option(67108864, "--bytes-read"),
+    bytes_write: int = typer.Option(67108864, "--bytes-write"),
+    reduction: bool = typer.Option(False, "--reduction"),
+    cold_l2: bool = typer.Option(True, "--cold-l2/--warm-l2"),
+    node_class: str = typer.Option("normal", "--node-class"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Simulate memory-bound elementwise or RMSNorm kernels on H200 SXM."""
+    res = simulate_elementwise(
+        bytes_read=bytes_read, bytes_write=bytes_write, is_reduction=reduction,
+        cold_l2=cold_l2, node_class=node_class,
+    )
+    if json_out:
+        typer.echo(json.dumps(res.to_dict(), indent=2))
+    else:
+        _print_sim(res)
+
+
+@predict_app.command("allreduce")
+def cmd_predict_allreduce(
+    msg_kb: float = typer.Option(128.0, "--msg-kb"),
+    gpus: int = typer.Option(8, "--gpus"),
+    algo: str = typer.Option("2shot_pull", "--algo"),
+    straggler_us: float = typer.Option(0.0, "--straggler-us"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Simulate NVLink 4.0 All-Reduce transport floor vs straggler wait."""
+    res = simulate_allreduce(
+        msg_bytes=int(msg_kb * 1024), num_gpus=gpus, algo=algo, include_straggler_us=straggler_us,
+    )
+    if json_out:
+        typer.echo(json.dumps(res.to_dict(), indent=2))
+    else:
+        _print_sim(res)
+
+
+@predict_app.command("kernel")
+def cmd_predict_kernel(
+    source_file: Path = typer.Argument(..., exists=True),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Static Hopper SM90A hazard scan of a .cu/.ptx/.py kernel file."""
+    info = analyze_kernel_source(source_file)
+    if json_out:
+        typer.echo(json.dumps(info, indent=2))
+        return
+    console.print(f"[bold]{source_file.name}[/bold]  sm90a_score={info['static_sm90a_score']:.1f}/100")
+    feats = "  ".join(f"{k}={v}" for k, v in info["features"].items())
+    console.print(f"  features     [dim]{feats}[/dim]")
+    for h in info["hazards"]:
+        console.print(f"  [yellow]trap[/yellow]         {h}")
+
+
+@app.command("roofline")
+def cmd_roofline(
+    dtype: str = typer.Option("bf16", "--dtype"),
+) -> None:
+    """Print empirical H200 SXM size-matched HBM3e bandwidth curve and compute ridge points."""
+    hw = H200_SXM
+    sust_tf = hw.effective_tflops(dtype, sustained=True)
+    peak_tf = hw.peak_tflops.get(dtype.lower(), 989.5)
+    t = _tbl(f"H200 SXM Empirical Roofline ({dtype.upper()} | sustained={sust_tf:.0f} TF/s @ 700W, peak={peak_tf:.0f} TF/s)")
+    t.add_column("TRANSFER SIZE", justify="right")
+    t.add_column("MEASURED HBM3e", justify="right")
+    t.add_column("% OF 4.8 TB/S", justify="right")
+    t.add_column("RIDGE (FLOP/B)", justify="right")
+    for b, bw in hw.cold_hbm_curve:
+        sz = f"{b/1e9:.0f} GiB" if b >= 1e9 else f"{b/1e6:.0f} MiB"
+        t.add_row(sz, f"{bw:.2f} TB/s", f"{bw/hw.hbm_peak_tb_s*100:.1f}%", f"{sust_tf/bw:.0f}")
+    console.print(t)
+
+
+@app.command("cost")
+def cmd_cost(
+    db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Replay recorded GPU sessions to quantify idle time, cold boots, and counterfactual savings."""
+    if not db_path.exists():
+        console.print("[red]error:[/red] calibration database not found. Run `gpudyno ingest` first.")
+        raise typer.Exit(1)
+    conn = connect_db(db_path)
+    rep = run_cost_simulation(conn)
+    conn.close()
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+        return
+
+    t = _tbl(f"8xH200 Serving Spend Breakdown (H200=${rep.serving_total_h200_usd:,.2f}, CPU/mem=${rep.serving_other_usd:,.2f})")
+    t.add_column("CATEGORY")
+    t.add_column("8-GPU MIN", justify="right")
+    t.add_column("USD", justify="right")
+    t.add_column("SHARE", justify="right")
+    for k, v in sorted(rep.serving_breakdown.items(), key=lambda x: -x[1]["usd"]):
+        t.add_row(k, f"{v['min']:,.0f}", f"${v['usd']:,.2f}", f"{v['pct']:.1f}%")
+    console.print(t)
+
+    pt = _tbl("Counterfactual Savings Policies")
+    pt.add_column("POLICY")
+    pt.add_column("SPEND", justify="right")
+    pt.add_column("SAVED", justify="right")
+    pt.add_column("SAVED %", justify="right")
+    for p in rep.serving_policies:
+        pt.add_row(p.name, f"${p.spend_usd:,.2f}", f"${p.saved_usd:,.2f}", f"{p.saved_pct:.1f}%")
+    console.print(pt)
+    console.print(
+        f"[bold]combined avoidable spend:[/bold] ${rep.combined_avoidable_usd:,.2f} / ${rep.combined_total_usd:,.2f} "
+        f"({rep.combined_avoidable_pct:.1f}%)"
+    )
+
+
+@app.command("rank")
+def cmd_rank(
+    files: list[Path] = typer.Argument(None),
+    db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Rank candidate kernel files or evaluate Kendall-tau ranking accuracy on ingested H200 profiles."""
+    if files:
+        ranked = rank_source_files([str(f) for f in files])
+        if json_out:
+            typer.echo(json.dumps([vars(r) for r in ranked], indent=2))
+            return
+        t = _tbl("Static SM90A Candidate Ranking")
+        t.add_column("#", justify="right")
+        t.add_column("FILE")
+        t.add_column("SCORE", justify="right")
+        t.add_column("DECISION")
+        for i, r in enumerate(ranked, 1):
+            t.add_row(str(i), Path(r.name).name, f"{r.predicted_score:.1f}", r.decision)
+        console.print(t)
+        return
+
+    if not db_path.exists():
+        console.print("[red]error:[/red] calibration database not found. Run `gpudyno ingest` first.")
+        raise typer.Exit(1)
+    conn = connect_db(db_path)
+    gates = evaluate_phase5_gate(conn)
+    conn.close()
+    if json_out:
+        typer.echo(json.dumps([vars(g) for g in gates], indent=2))
+        return
+    t = _tbl("Ranking Validation (Kendall tau >= 0.50 gate)")
+    t.add_column("FAMILY")
+    t.add_column("N", justify="right")
+    t.add_column("TAU", justify="right")
+    t.add_column("CONFIDENT ACC", justify="right")
+    t.add_column("GATE")
+    for g in gates:
+        badge = "[green]PASS[/green]" if g.gate_passed else "[red]FAIL[/red]"
+        t.add_row(g.problem, str(g.num_items), f"{g.kendall_tau:.3f}", f"{g.pairwise_acc_confident:.1f}%", badge)
+    console.print(t)
+
+
+@app.command("serve")
+def cmd_serve(
+    preset: str = typer.Option("current", "--preset"),
+    placement: bool = typer.Option(False, "--placement"),
+    overlap: bool = typer.Option(False, "--overlap"),
+    fuse_glue: bool = typer.Option(False, "--fuse-glue"),
+    mfs12: bool = typer.Option(False, "--mfs12"),
+    node_class: str = typer.Option("normal", "--node-class"),
+    translate_proxy: Optional[float] = typer.Option(None, "--translate-proxy"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Simulate 8xH200 serving throughput or translate proxy gains to production gains."""
+    if translate_proxy is not None:
+        tr = translate_proxy_to_judge(translate_proxy)
+        if json_out:
+            typer.echo(json.dumps(tr, indent=2))
+        else:
+            console.print(
+                f"proxy={tr['proxy_gain_pct']:+.2f}%  ->  expected_prod={tr['expected_judge_gain_pct']:+.2f}%  "
+                f"[dim](95% CI {tr['judge_ci_95_pct'][0]:+.1f}%..{tr['judge_ci_95_pct'][1]:+.1f}%, divisor={tr['divisor']}x)[/dim]"
+            )
+        return
+
+    cfg = (
+        ServingSimConfig(
+            name="optimized_8xh200", expert_hbm_eff=0.85, dense_hbm_eff=0.70,
+            routing_placement=True, overlap_collectives=True, fuse_glue=True,
+            delayer_mfs12=True, warm_non_forward_ms=15.0, node_class=node_class,
+        )
+        if preset == "practical"
+        else ServingSimConfig(
+            name="baseline_8xh200", routing_placement=placement,
+            overlap_collectives=overlap, fuse_glue=fuse_glue, delayer_mfs12=mfs12, node_class=node_class,
+        )
+    )
+    rep = simulate_serving_8xh200(cfg)
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+        return
+    t = _tbl(f"8xH200 Serving ({rep.config_name} | score={rep.score:.3f}x / {rep.practical_ceiling:.2f}x practical)")
+    t.add_column("CONC", justify="right")
+    t.add_column("STEP", justify="right")
+    t.add_column("16K CHUNK", justify="right")
+    t.add_column("TOK/S/GPU", justify="right")
+    t.add_column("VS STOCK", justify="right")
+    for r in rep.rungs:
+        t.add_row(f"c{r.concurrency}", f"{r.decode_step_ms:.2f}ms", f"{r.cold_chunk_ms:.0f}ms", f"{r.tok_s_per_gpu:,.0f}", f"{r.ratio_vs_stock:.2f}x")
+    console.print(t)
+
+
+@app.command("ingest")
+def cmd_ingest(
+    okc_root: Path = typer.Option(DEFAULT_OKC_ROOT, "--data-root"),
+    ledger_path: Path = typer.Option(DEFAULT_OGPU_LEDGER, "--ledger"),
+    db_path: Path = typer.Option(DEFAULT_DB_PATH, "--db"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Ingest real H200 measurements & billing traces into the local SQLite calibration store."""
+    summary = ingest_all(db_path=db_path, okc_root=okc_root, ledger_path=ledger_path, reset=True)
+    if json_out:
+        typer.echo(json.dumps(summary, indent=2))
+        return
+    console.print(f"[bold]ingested -> {db_path}[/bold]")
+    for k, v in summary.items():
+        if k != "noise_verification":
+            console.print(f"  {k:24s} {v:,}")
+
+
+@app.command("verify-script")
+def cmd_verify_script(
+    out: Path = typer.Option(Path("scripts/verify_h200.py"), "--out", "-o"),
+) -> None:
+    """Generate standalone PyTorch + NVML bare-metal H200 verification & node-certification script."""
+    p = write_verify_script(out)
+    console.print(f"wrote {p.resolve()}")
+    console.print(f"  run on H200:  python3 {p} --out h200_measured_receipt.json")
+    console.print("  score error:  gpudyno compare h200_measured_receipt.json")
+
+
+@app.command("compare")
+def cmd_compare(
+    receipt: Path = typer.Argument(..., exists=True, help="JSON receipt produced by verify_h200.py"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Score simulator predictions against a bare-metal H200 measured JSON receipt."""
+    rep = compare_against_receipt(receipt)
+    if json_out:
+        typer.echo(json.dumps(rep, indent=2))
+        return
+    t = _tbl(f"Sim vs Bare-Metal H200 ({rep['machine'].get('gpu_name', 'H200')} | grade={rep['node_health_grade']})")
+    t.add_column("WORKLOAD")
+    t.add_column("PRED (us)", justify="right")
+    t.add_column("MEAS (us)", justify="right")
+    t.add_column("ERR %", justify="right")
+    t.add_column("95% CI")
+    t.add_column("BOTTLENECK")
+    for c in rep["cases"]:
+        ci = "[green]IN[/green]" if c["in_95_ci"] else "[red]OUT[/red]"
+        t.add_row(c["id"], f"{c['predicted_us']:,.2f}", f"{c['measured_us']:,.2f}", f"{c['signed_err_pct']:+.1f}%", ci, c["bottleneck"])
+    console.print(t)
+    console.print(
+        f"  summary      mape={rep['mape_pct']:.2f}%  median_ape={rep['median_ape_pct']:.2f}%  "
+        f"kendall_tau={rep['kendall_tau']:.3f}  ci_coverage={rep['ci_coverage_pct']:.1f}%"
+    )
+
+
+if __name__ == "__main__":
+    app()
