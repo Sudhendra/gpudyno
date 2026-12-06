@@ -14,20 +14,22 @@ def test_scalar_config_and_guides_exist_and_clean():
     cfg_path = docs_dir / "scalar.config.json"
     assert cfg_path.exists()
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    assert cfg["scalar"] == "2.0.0"
+    assert cfg["subdomain"] == "gpudyno"
+    assert len(cfg["guides"]) >= 1
+    assert len(cfg["references"]) >= 1
 
-    routes = cfg["navigation"]["routes"]
-    assert len(routes) >= 7
-    for route, entry in routes.items():
-        if entry["type"] == "page":
-            fp = docs_dir / entry["filepath"]
-            assert fp.exists(), f"Missing guide for route {route}: {fp}"
-            txt = fp.read_text(encoding="utf-8")
-            assert "\u2014" not in txt, f"Em dash found in {fp}"
-            assert len(txt.strip()) > 200
-        elif entry["type"] == "reference":
-            src = docs_dir / entry["source"]
-            assert src.exists(), f"Missing OpenAPI source: {src}"
+    sidebar = cfg["guides"][0]["sidebar"]
+    assert len(sidebar) >= 7
+    for entry in sidebar:
+        fp = docs_dir / entry["path"]
+        assert fp.exists(), f"Missing guide: {fp}"
+        txt = fp.read_text(encoding="utf-8")
+        assert "\u2014" not in txt, f"Em dash found in {fp}"
+        assert len(txt.strip()) > 200
+
+    for ref in cfg["references"]:
+        src = docs_dir / ref["path"]
+        assert src.exists(), f"Missing OpenAPI source: {src}"
 
     assert (docs_dir / "index.html").exists()
     assert "\u2014" not in Path("README.md").read_text(encoding="utf-8")

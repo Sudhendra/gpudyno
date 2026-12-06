@@ -1,57 +1,78 @@
 {
-  "$schema": "https://registry.scalar.com/@scalar/schemas/config",
-  "scalar": "2.0.0",
-  "info": {
+  "$schema": "https://cdn.scalar.com/schema/scalar-config.json",
+  "subdomain": "gpudyno",
+  "siteMeta": {
     "title": "gpudyno Documentation",
     "description": "Zero-GPU NVIDIA H200 SXM performance oracle, AI-agent Speed-of-Light pruner, GitHub Actions CI gate, MCP server, and bare-metal cloud GPU certifier."
   },
   "siteConfig": {
-    "theme": "default",
-    "darkMode": true,
-    "hideClientButton": false
+    "theme": "default"
   },
-  "navigation": {
-    "routes": {
-      "/": {
-        "title": "Getting Started",
-        "type": "page",
-        "filepath": "guides/getting-started.md"
-      },
-      "/cli": {
-        "title": "CLI Reference",
-        "type": "page",
-        "filepath": "guides/cli-reference.md"
-      },
-      "/sol-and-diff": {
-        "title": "SOL Headroom & Diff",
-        "type": "page",
-        "filepath": "guides/sol-and-diff.md"
-      },
-      "/mcp-agents": {
-        "title": "MCP Server for AI Agents",
-        "type": "page",
-        "filepath": "guides/mcp-agents.md"
-      },
-      "/github-actions-ci": {
-        "title": "GitHub Actions CI Gate",
-        "type": "page",
-        "filepath": "guides/github-actions-ci.md"
-      },
-      "/hardware-certifier": {
-        "title": "Cloud Hardware Certifier",
-        "type": "page",
-        "filepath": "guides/hardware-certifier.md"
-      },
-      "/architecture": {
-        "title": "Architecture & Accuracy",
-        "type": "page",
-        "filepath": "guides/architecture-and-accuracy.md"
-      },
-      "/api-reference": {
-        "title": "API Reference",
-        "type": "reference",
-        "source": "./openapi.yaml"
-      }
+  "guides": [
+    {
+      "name": "Guides",
+      "slug": "guides",
+      "description": "Zero-GPU pre-flight simulation, SOL headroom budgets, MCP agent integration, CI PR gate, and cloud hardware certification.",
+      "sidebar": [
+        {
+          "name": "Getting Started",
+          "type": "page",
+          "path": "guides/getting-started.md"
+        },
+        {
+          "name": "CLI Reference",
+          "type": "page",
+          "path": "guides/cli-reference.md"
+        },
+        {
+          "name": "SOL Headroom & Diff",
+          "type": "page",
+          "path": "guides/sol-and-diff.md"
+        },
+        {
+          "name": "MCP Server for AI Agents",
+          "type": "page",
+          "path": "guides/mcp-agents.md"
+        },
+        {
+          "name": "GitHub Actions CI Gate",
+          "type": "page",
+          "path": "guides/github-actions-ci.md"
+        },
+        {
+          "name": "Cloud Hardware Certifier",
+          "type": "page",
+          "path": "guides/hardware-certifier.md"
+        },
+        {
+          "name": "Architecture & Accuracy",
+          "type": "page",
+          "path": "guides/architecture-and-accuracy.md"
+        }
+      ]
     }
-  }
+  ],
+  "references": [
+    {
+      "name": "API Reference",
+      "slug": "api-reference",
+      "description": "Interactive OpenAPI 3.1 REST API reference for gpudyno.",
+      "path": "openapi.yaml"
+    }
+  ],
+  "header": [
+    {
+      "type": "guide",
+      "slug": "guides"
+    },
+    {
+      "type": "reference",
+      "slug": "api-reference"
+    },
+    {
+      "type": "link",
+      "title": "GitHub",
+      "link": "https://github.com/Sudhendra/gpudyno"
+    }
+  ]
 }
