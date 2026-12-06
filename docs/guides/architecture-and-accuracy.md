@@ -6,15 +6,7 @@
 
 ## System Architecture
 
-```mermaid
-flowchart LR
-    Code["PyTorch / Triton / CUDA Source"] --> Trace["Zero-GPU Tracer (FakeTensor + Compiler-IR)"]
-    Trace --> Physics["Calibrated H200 Roofline & Microarch Model"]
-    DB["SQLite Calibration Corpus + Real Silicon Receipts"] --> Physics
-    Physics --> Outputs["SOL Headroom / Diff Gate / MCP / REST API"]
-    Verify["verify_h200.py (--soak, ECC, PCIe/NVMe)"] --> Cert["gpudyno certify (SHA-256 PASS/DEGRADED/LEMON)"]
-    Cert --> DB
-```
+![gpudyno Closed-Loop Architecture](/architecture.svg)
 
 ### 1. Zero-GPU PyTorch Tracer (`src/gpudyno/tracer.py`)
 - Executes real PyTorch `.py` modules inside `FakeTensorMode` with nested `TorchFunctionMode` (intercepting fused primitives: `F.scaled_dot_product_attention`, `F.rms_norm`, `F.layer_norm`, `F.softmax`, `torch._scaled_mm`) and `TorchDispatchMode` (capturing lowered ATen GEMM, reduction, and elementwise ops).

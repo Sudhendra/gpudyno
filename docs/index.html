@@ -232,7 +232,8 @@
           const res = await fetch(g.path);
           if (!res.ok) throw new Error("HTTP " + res.status);
           const md = await res.text();
-          body.innerHTML = window.marked ? marked.parse(md) : "<pre>" + md + "</pre>";
+          const fixedMd = md.replace(/\]\(\/([^/)]+\.(?:svg|png|jpg|webp))\)/g, "](./assets/$1)");
+          body.innerHTML = window.marked ? marked.parse(fixedMd) : "<pre>" + fixedMd + "</pre>";
         } catch (err) {
           body.innerHTML =
             "<h1>Local Preview Notice</h1>" +

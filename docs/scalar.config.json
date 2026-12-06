@@ -1,6 +1,7 @@
 {
   "$schema": "https://cdn.scalar.com/schema/scalar-config.json",
   "subdomain": "gpudyno",
+  "assetsDir": "assets",
   "siteMeta": {
     "title": "gpudyno Documentation",
     "description": "Zero-GPU NVIDIA H200 SXM performance oracle, AI-agent Speed-of-Light pruner, GitHub Actions CI gate, MCP server, and bare-metal cloud GPU certifier."
