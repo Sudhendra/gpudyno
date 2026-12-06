@@ -1,39 +1,53 @@
 # gpudyno
 
-**NVIDIA H200 SXM GPU Simulator, CPU Pre-Flight CLI, and Bare-Metal Hardware Certifier.**
+Zero-GPU NVIDIA H200 SXM performance oracle, AI-agent Speed-of-Light (SOL) pruner, GitHub Actions CI regression gate, MCP server, and bare-metal cloud GPU hardware certifier.
 
-> Proprietary / Private repository. Starting with NVIDIA H200 SXM (Hopper `sm_90a`), designed to expand to additional commercial GPUs based on calibration results.
+## What gpudyno Does
 
-## Capabilities
+1. **Zero-GPU Dry-Run (`gpudyno dryrun`)**: Runs unmodified PyTorch `.py` scripts on CPU via `FakeTensorMode` (0 GPU, 0 bytes weight RAM). Catches real shape/dtype crashes in under 50 ms, computes peak VRAM breakdown (weights, inputs, activations, optional `--backward` AdamW states), predicts H200 step latency with 95% confidence intervals, and detects unfused elementwise chains.
+2. **Speed-of-Light Headroom (`gpudyno sol`)**: Reports `% of H200 SOL`, recoverable microseconds, fusion wins, and an explicit `stop_optimizing` budget flag so engineers and AI coding agents stop wasting tokens near physical silicon ceilings.
+3. **Noise-Aware Diff & CI PR Gate (`gpudyno diff` + `.github/actions/gpudyno-gate`)**: Compares baseline vs candidate on CPU with 6% H200 hardware noise-floor abstention, VRAM/OOM regression detection, monthly fleet `$` impact, and sticky GitHub PR comments on standard CPU runners.
+4. **Production MCP Server (`gpudyno mcp`)**: Spec-compliant JSON-RPC 2.0 MCP stdio server exposing 8 tools and 2 resources for Claude Code, Cursor, Codex, and custom RL kernel agents, with strict `stdout` isolation.
+5. **Compiler-IR Kernel Analyzer & Ranker (`gpudyno predict kernel`, `gpudyno rank`)**: Parses `ptxas -v` stats (registers, SMEM, spills), Hopper SM90A occupancy, WGMMA/TMA adoption, and Triton `@triton.autotune` tile configs with conformal abstention.
+6. **Cloud Hardware Certifier (`gpudyno verify-script`, `gpudyno certify`, `gpudyno compare`)**: Runs a bare-metal H200 probe (`--soak 60` first-minute thermal ramp, NVML 20 Hz telemetry, ECC SBE/DBE deltas, PCIe H2D/D2H, local NVMe I/O) and issues tamper-evident SHA-256 `PASS / DEGRADED / LEMON` certificates.
 
-- **Zero-GPU CPU Dry-Run (`gpudyno dryrun`)**: Traces real PyTorch models on CPU via `FakeTensorMode` (zero GPU, zero weight RAM) to catch shape/dtype crashes in `<50 ms`, report VRAM breakdowns (weights, inputs, peak activations, optional `--backward` AdamW states), detect unfused elementwise chains, and estimate H200 latency with 95% confidence bounds.
-- **Offline A/B Pruning (`gpudyno diff`)**: Compares two candidate models/kernels on CPU against the 6% H200 hardware noise floor (pruning clear regressions offline and abstaining on close deltas).
-- **Workload Sizing & Cost Advisor (`gpudyno size`)**: Compares H200, H100, A100, and L40S on VRAM fit, tokens/sec, TTFT, and `$/1M tokens`, with 1-page Markdown report export.
-- **Bare-Metal Hardware Certifier (`gpudyno verify-script` / `gpudyno compare`)**: Generates a standalone 45-second script (`scripts/verify_h200.py`) with 20 Hz `pynvml` telemetry and streaming HBM3e probes to grade supplied H200 nodes (`A / B / LEMON`) and score simulator accuracy against real silicon.
-- **Honest Calibration Audit (`gpudyno audit`)**: Separates cross-shape physics ordering from same-shape custom kernel gaps and uncalibrated MoE benchmarks.
+## Blind Bare-Metal H200 Validation
+
+Validated blindly against a rented RunPod NVIDIA H200 SXM (`data/real_h200_runpod.json`, 13 workloads including 2 held-out Llama-3 8B Transformer blocks):
+
+- **5.03% MAPE** | **3.74% median APE** | **Kendall tau = 0.974** | **84.6% 95%-CI coverage**
+- Held-out Llama-3 block (fused): Predicted `1,370.93 us` vs Measured `1,382.93 us` (**-0.9%**)
+- Held-out Llama-3 block (unfused): Predicted `1,520.05 us` vs Measured `1,558.50 us` (**-2.5%**)
 
 ## Quickstart
 
 ```bash
-# Install editable (with optional PyTorch for FakeTensor CPU tracing)
+pip install --index-url https://download.pytorch.org/whl/cpu torch
 pip install -e .
 
-# 1. Pre-flight GPU sizing report
-PYTHONPATH=src python3 -m gpudyno size --model llama-3-70b --dtype fp8 --users 8 --context 8192 --hours 4
-
-# 2. Catch shape bugs on CPU (<50 ms, $0)
-PYTHONPATH=src python3 -m gpudyno dryrun examples/sample_buggy_block.py
-
-# 3. Diff unfused vs. fused Transformer blocks on CPU
-PYTHONPATH=src python3 -m gpudyno diff examples/sample_unfused_block.py examples/sample_transformer_block.py
-
-# 4. Compare predictions against real bare-metal RunPod H200 SXM receipt
-PYTHONPATH=src python3 -m gpudyno compare data/real_h200_runpod.json
+gpudyno dryrun examples/sample_transformer_block.py
+gpudyno sol examples/sample_unfused_block.py
+gpudyno diff examples/sample_transformer_block.py examples/sample_unfused_block.py
+gpudyno certify data/real_h200_runpod.json
+gpudyno mcp --print-config
 ```
 
-## Live Bare-Metal Validation (`data/real_h200_runpod.json`)
+## Documentation (Scalar Docs)
 
-Validated blind on a live RunPod NVIDIA H200 SXM (`GPU-44315d06`, Grade A, 1980 MHz, 700 W TDP):
-- **Held-out Llama-3 8B Transformer Block (Fused):** Predicted `1,370.9 us` vs. Real `1,382.9 us` (**`-0.9%`**)
-- **Held-out Llama-3 8B Transformer Block (Unfused):** Predicted `1,520.1 us` vs. Real `1,558.5 us` (**`-2.5%`**)
-- **Overall (13 workloads):** `5.03%` MAPE, `3.74%` median error, `84.6%` 95%-CI coverage, `Kendall tau = 0.974`.
+Full guides and interactive OpenAPI 3.1 API Reference live in [`docs/`](docs/):
+
+```bash
+# Optional: start local REST API for interactive "Test Request" inside Scalar Docs
+gpudyno api --host 127.0.0.1 --port 8787
+
+# Preview with Scalar CLI or Python HTTP server
+cd docs && npx @scalar/cli project preview
+# or:
+cd docs && python3 -m http.server 8080
+```
+
+## Testing
+
+```bash
+pytest -v
+```

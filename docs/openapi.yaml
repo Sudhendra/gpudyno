@@ -1,0 +1,613 @@
+openapi: 3.1.0
+info:
+  title: gpudyno API
+  version: 0.2.0
+  summary: Zero-GPU H200 SXM performance prediction, Speed-of-Light headroom, PR diff gate, compiler-IR kernel ranking, and hardware certification API.
+  description: |
+    `gpudyno` predicts NVIDIA H200 SXM latency, VRAM footprint, OOM risk, Speed-of-Light (SOL) headroom, and cloud rental health directly from Python/PyTorch, Triton, and CUDA/PTX code without requiring a physical GPU.
+
+    ### Running Locally for Interactive Testing
+    Start the local zero-dependency REST server and click **Test Request** on any endpoint below:
+
+    ```bash
+    gpudyno api --host 127.0.0.1 --port 8787
+    ```
+
+    ### Calibration Grounding
+    - Blind bare-metal H200 SXM validation: **5.03% MAPE**, **3.74% median APE**, **Kendall tau = 0.974** across 13 operators and held-out Llama-3 8B Transformer blocks (`-0.9%` fused, `-2.5%` unfused).
+    - Honest hardware noise-floor abstention at **6.0%** (deltas inside H200 variance return `ABSTAIN`).
+  contact:
+    name: Sudhendra Kambhamettu
+    email: sudhendrakambhamettu@gmail.com
+    url: https://github.com/Sudhendra/gpudyno
+
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local gpudyno API server (`gpudyno api`)
+
+tags:
+  - name: System
+    description: Health checks, calibrated GPU hardware specs, and supported LLM model catalog.
+  - name: Simulation & Dry-Run
+    description: Zero-GPU PyTorch FakeTensor dry-run tracing and operator-level physics simulation.
+  - name: AI Agents & CI
+    description: Speed-of-Light (SOL) optimization budgets, candidate diffs, and compiler-IR kernel ranking.
+  - name: Sizing & Economics
+    description: Multi-GPU VRAM fit, throughput, and cost-per-token workload sizing.
+  - name: Hardware Certifier
+    description: Tamper-evident SHA-256 cloud GPU certification (PASS / DEGRADED / LEMON) and sim-vs-real accuracy scoring.
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Health check
+      operationId: getHealth
+      description: Confirm that the local gpudyno HTTP API is running and check the installed version.
+      responses:
+        "200":
+          description: Service is healthy.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  service: { type: string, example: gpudyno }
+                  version: { type: string, example: 0.2.0 }
+
+  /v1/hardware:
+    get:
+      tags: [System]
+      summary: List calibrated GPU hardware specifications
+      operationId: listHardware
+      description: Returns empirical specifications, HBM capacities, sustained TFLOP/s ceilings, noise-floor thresholds, and default cloud hourly rates.
+      responses:
+        "200":
+          description: Calibrated GPU profiles keyed by short SKU name.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  gpus:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        arch: { type: string }
+                        sm_count: { type: integer }
+                        hbm_capacity_gb: { type: number }
+                        hbm_peak_tb_s: { type: number }
+                        l2_cache_mib: { type: number }
+                        abstention_threshold_pct: { type: number }
+                        hourly_rate_usd: { type: number }
+
+  /v1/models:
+    get:
+      tags: [System]
+      summary: List built-in LLM catalog for sizing
+      operationId: listModels
+      description: Returns pre-configured model architectures supported by `/v1/size`.
+      responses:
+        "200":
+          description: Model catalog definitions.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  models:
+                    type: object
+                    additionalProperties:
+                      type: object
+
+  /v1/dryrun:
+    post:
+      tags: [Simulation & Dry-Run]
+      summary: Zero-GPU CPU dry-run of PyTorch, Triton, or CUDA code
+      operationId: dryrunScript
+      description: |
+        Traces a PyTorch `.py` model on CPU using `FakeTensorMode` (zero GPU, zero real weight RAM) or statically/ptxas-analyzes a `.cu`/`.ptx`/Triton file.
+        Catches shape/dtype crashes before GPU rental, computes peak VRAM breakdown (weights, inputs, activations, optional AdamW optimizer states), predicts step latency with 95% confidence intervals, and detects unfused elementwise chains.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DryRunRequest"
+            examples:
+              inlinePyTorchBlock:
+                summary: Inline PyTorch MLP block
+                value:
+                  filename: mlp_block.py
+                  dtype: bf16
+                  gpu: h200
+                  backward: false
+                  code: |
+                    import torch, torch.nn as nn, torch.nn.functional as F
+                    class Model(nn.Module):
+                        def __init__(self):
+                            super().__init__()
+                            self.w1 = nn.Linear(4096, 14336, bias=False)
+                            self.w2 = nn.Linear(14336, 4096, bias=False)
+                        def forward(self, x):
+                            return self.w2(F.silu(self.w1(x)))
+                    def get_inputs():
+                        return [torch.randn(4, 512, 4096, dtype=torch.bfloat16)]
+      responses:
+        "200":
+          description: Dry-run simulation report.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DryRunResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/sol:
+    post:
+      tags: [AI Agents & CI]
+      summary: Speed-of-Light (SOL) headroom & stop-optimizing oracle
+      operationId: solHeadroom
+      description: |
+        Computes per-operator and end-to-end percentage of physical H200 Speed-of-Light achieved, recoverable microseconds, fusion savings, and an explicit `stop_optimizing` budget flag for AI coding agents.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SolRequest"
+            examples:
+              unfusedRmsNorm:
+                summary: Detect high-ROI fusion win on unfused RMSNorm
+                value:
+                  filename: unfused_norm.py
+                  dtype: bf16
+                  stop_threshold_pct: 85.0
+                  code: |
+                    import torch, torch.nn as nn
+                    class Model(nn.Module):
+                        def __init__(self):
+                            super().__init__()
+                            self.w = nn.Parameter(torch.ones(4096))
+                            self.fc = nn.Linear(4096, 4096, bias=False)
+                        def forward(self, x):
+                            xf = x.float()
+                            h = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(x.dtype) * self.w
+                            return self.fc(h)
+                    def get_inputs():
+                        return [torch.randn(4, 512, 4096, dtype=torch.bfloat16)]
+      responses:
+        "200":
+          description: Speed-of-Light headroom report.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SolResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/diff:
+    post:
+      tags: [AI Agents & CI]
+      summary: Compare baseline vs candidate with 6% noise-floor abstention and CI gate
+      operationId: diffVariants
+      description: |
+        Compares two implementations (files or inline snippets) on CPU. Reports latency delta, 6% H200 noise-floor abstention verdict, peak VRAM/OOM transitions, fusion chain deltas, estimated monthly fleet cost delta, optional GitHub PR Markdown comment, and pass/fail CI gate status.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DiffRequest"
+            examples:
+              fusedVsUnfused:
+                summary: Compare fused vs unfused RMSNorm
+                value:
+                  dtype: bf16
+                  fleet_gpus: 8
+                  max_latency_regression_pct: 6.0
+                  fail_on_oom: true
+                  include_markdown: true
+                  before_filename: fused.py
+                  before_code: |
+                    import torch, torch.nn as nn, torch.nn.functional as F
+                    class Model(nn.Module):
+                        def __init__(self):
+                            super().__init__()
+                            self.w = nn.Parameter(torch.ones(4096))
+                            self.fc = nn.Linear(4096, 4096, bias=False)
+                        def forward(self, x):
+                            return self.fc(F.rms_norm(x, (4096,), self.w, 1e-6))
+                    def get_inputs():
+                        return [torch.randn(4, 512, 4096, dtype=torch.bfloat16)]
+                  after_filename: unfused.py
+                  after_code: |
+                    import torch, torch.nn as nn
+                    class Model(nn.Module):
+                        def __init__(self):
+                            super().__init__()
+                            self.w = nn.Parameter(torch.ones(4096))
+                            self.fc = nn.Linear(4096, 4096, bias=False)
+                        def forward(self, x):
+                            xf = x.float()
+                            h = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(x.dtype) * self.w
+                            return self.fc(h)
+                    def get_inputs():
+                        return [torch.randn(4, 512, 4096, dtype=torch.bfloat16)]
+      responses:
+        "200":
+          description: Diff comparison and CI gate evaluation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiffResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/rank:
+    post:
+      tags: [AI Agents & CI]
+      summary: Rank same-shape CUDA, PTX, or Triton kernel candidates
+      operationId: rankKernels
+      description: |
+        Ranks 2+ kernel implementations for the same shape using Hopper SM90A compiler-IR features (`ptxas -v` registers/spills/SMEM, occupancy, WGMMA vs legacy MMA, TMA, Triton tile/stage configs) with 6% conformal abstention.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RankRequest"
+            examples:
+              wgmmaVsLegacy:
+                summary: Rank Hopper WGMMA+TMA kernel vs legacy MMA+fence kernel
+                value:
+                  gpu: h200
+                  candidates:
+                    - name: hopper_wgmma.cu
+                      code: '__global__ void k() { asm("wgmma.mma_async.sync.aligned"); asm("cp.async.bulk.tensor"); }'
+                      ptxas_log: "Used 128 registers, 98304 bytes smem"
+                    - name: legacy_spill.cu
+                      code: '__global__ void k() { asm("mma.sync.aligned"); __threadfence(); __threadfence(); __threadfence_system(); }'
+                      ptxas_log: "64 bytes spill stores, 64 bytes spill loads\nUsed 232 registers, 163840 bytes smem"
+      responses:
+        "200":
+          description: Ranked kernel candidates with pruning / abstention decisions.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RankResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/kernel/analyze:
+    post:
+      tags: [AI Agents & CI]
+      summary: Extract Hopper SM90A compiler-IR features for a single kernel
+      operationId: analyzeKernel
+      description: Extracts register/SMEM/spill counts (live `ptxas` or pasted `ptxas_log`), SM90A warp occupancy, WGMMA/TMA/barrier counts, Triton autotune configs, strengths, and hazards.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                file_path: { type: string }
+                code: { type: string }
+                filename: { type: string, default: kernel.cu }
+                ptxas_log: { type: string }
+                run_ptxas: { type: boolean, default: true }
+                gpu: { type: string, enum: [h200, h100, a100, l40s], default: h200 }
+      responses:
+        "200":
+          description: Structured compiler-IR kernel report.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/predict:
+    post:
+      tags: [Simulation & Dry-Run]
+      summary: Simulate a single GPU operator (GEMM, Attention, MoE, Elementwise, AllReduce)
+      operationId: predictOp
+      description: Runs the calibrated empirical physics model for an individual operator with 95% confidence intervals, SOL ceiling, bottleneck classification, and thermal/power-cap scaling.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PredictOpRequest"
+            examples:
+              gemm4096Bf16:
+                summary: 4096x4096x4096 BF16 GEMM on H200
+                value:
+                  op: gemm
+                  gpu: h200
+                  m: 4096
+                  n: 4096
+                  k: 4096
+                  dtype: bf16
+              decodeAttention80k:
+                summary: 80k-context GQA decode attention on H200
+                value:
+                  op: attention
+                  gpu: h200
+                  batch: 1
+                  q_len: 1
+                  kv_len: 80000
+                  n_q_heads: 32
+                  n_kv_heads: 8
+                  head_dim: 128
+                  dtype: bf16
+                  kv_dtype: fp8
+      responses:
+        "200":
+          description: Operator latency and roofline breakdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SimResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/size:
+    post:
+      tags: [Sizing & Economics]
+      summary: Size an LLM workload across H200, H100, A100, and L40S
+      operationId: sizeWorkload
+      description: Evaluates VRAM fit (weights + KV cache + runtime overhead), TTFT, tok/s/user, total throughput, hourly rental cost, and $/1M tokens across commercial GPUs.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model: { type: string, default: llama-3-70b, example: llama-3-70b }
+                dtype: { type: string, enum: [bf16, fp8, nvfp4], example: fp8 }
+                users: { type: integer, default: 8, example: 8 }
+                context_len: { type: integer, default: 8192, example: 8192 }
+                hours: { type: number, default: 4.0, example: 4.0 }
+                params_b: { type: number, description: Parameter count in billions for custom models }
+      responses:
+        "200":
+          description: Multi-GPU sizing comparison and recommendation.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/certify:
+    post:
+      tags: [Hardware Certifier]
+      summary: Certify a bare-metal GPU receipt (PASS / DEGRADED / LEMON)
+      operationId: certifyReceipt
+      description: Verifies SHA-256 tamper-evident integrity, HBM3e streaming bandwidth, power/clock caps, first-minute thermal soak droop, ECC SBE/DBE deltas, PCIe/NVMe I/O, and optional sim-vs-real accuracy scoring.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [receipt_path]
+              properties:
+                receipt_path: { type: string, example: data/real_h200_runpod.json }
+                include_sim_comparison: { type: boolean, default: true }
+      responses:
+        "200":
+          description: Hardware certification verdict and optional simulator accuracy score.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+components:
+  responses:
+    BadRequest:
+      description: Invalid parameters or missing file.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+              message: { type: string }
+
+  schemas:
+    DryRunRequest:
+      type: object
+      properties:
+        file_path: { type: string, description: Path to local .py, .cu, or .ptx file }
+        code: { type: string, description: Inline Python, Triton, CUDA, or PTX code snippet }
+        filename: { type: string, default: model.py }
+        dtype: { type: string, enum: [bf16, fp16, fp8, fp32], default: bf16 }
+        gpu: { type: string, enum: [h200, h100, a100, l40s], default: h200 }
+        batch: { type: integer }
+        seq: { type: integer }
+        m: { type: integer }
+        n: { type: integer }
+        k: { type: integer }
+        steps: { type: integer, default: 1000 }
+        backward: { type: boolean, default: false }
+        entry: { type: string }
+        ast_only: { type: boolean, default: false }
+
+    DryRunResponse:
+      type: object
+      properties:
+        file: { type: string }
+        kind: { type: string, enum: [python_pytorch, python_triton, cuda_ptx] }
+        status: { type: string, enum: [OK, OOM, CRASH_DETECTED] }
+        trace_mode: { type: string }
+        total_us: { type: number }
+        ci_95_us:
+          type: array
+          items: { type: number }
+        vram_gb: { type: number }
+        vram_breakdown_gb: { type: object }
+        fits_h200_141gb: { type: boolean }
+        fits_h100_80gb: { type: boolean }
+        primary_bottleneck: { type: string }
+        est_cost_usd: { type: number }
+        fusion_opportunities:
+          type: array
+          items: { type: object }
+        ops:
+          type: array
+          items: { type: object }
+
+    SolRequest:
+      allOf:
+        - $ref: "#/components/schemas/DryRunRequest"
+        - type: object
+          properties:
+            stop_threshold_pct: { type: number, default: 85.0 }
+
+    SolResponse:
+      type: object
+      properties:
+        file: { type: string }
+        gpu: { type: string }
+        status: { type: string }
+        total_predicted_us: { type: number }
+        total_sol_us: { type: number }
+        overall_sol_pct: { type: number }
+        max_recoverable_us: { type: number }
+        fusion_recoverable_us: { type: number }
+        stop_optimizing: { type: boolean }
+        optimization_priority: { type: string, enum: [HIGH, MEDIUM, LOW, STOP] }
+        agent_guidance: { type: string }
+        top_targets:
+          type: array
+          items: { type: object }
+
+    DiffRequest:
+      type: object
+      properties:
+        before_path: { type: string }
+        after_path: { type: string }
+        before_code: { type: string }
+        after_code: { type: string }
+        before_filename: { type: string, default: before.py }
+        after_filename: { type: string, default: after.py }
+        dtype: { type: string, default: bf16 }
+        gpu: { type: string, enum: [h200, h100, a100, l40s], default: h200 }
+        backward: { type: boolean, default: false }
+        fleet_gpus: { type: integer, default: 8 }
+        hourly_rate_usd: { type: number, default: 4.54 }
+        max_latency_regression_pct: { type: number }
+        max_vram_gb: { type: number }
+        max_vram_delta_gb: { type: number }
+        fail_on_oom: { type: boolean, default: false }
+        fail_on_new_fusion_chains: { type: boolean, default: false }
+        include_markdown: { type: boolean, default: false }
+
+    DiffResponse:
+      type: object
+      properties:
+        gpu: { type: string }
+        delta_us: { type: number }
+        delta_pct: { type: number }
+        speedup: { type: number }
+        within_noise_floor: { type: boolean }
+        verdict: { type: string }
+        vram_delta_gb: { type: number }
+        oom_regression: { type: boolean }
+        sol_delta_pct: { type: number }
+        economics: { type: object }
+        gate:
+          type: object
+          properties:
+            passed: { type: boolean }
+            exit_code: { type: integer }
+            failure_reasons:
+              type: array
+              items: { type: string }
+        markdown: { type: string }
+
+    RankRequest:
+      type: object
+      properties:
+        file_paths:
+          type: array
+          items: { type: string }
+        candidates:
+          type: array
+          items:
+            type: object
+            required: [name, code]
+            properties:
+              name: { type: string }
+              code: { type: string }
+              ptxas_log: { type: string }
+        gpu: { type: string, enum: [h200, h100, a100, l40s], default: h200 }
+
+    RankResponse:
+      type: object
+      properties:
+        gpu: { type: string }
+        noise_floor_pct: { type: number }
+        ranked:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              predicted_score: { type: number }
+              decision: { type: string }
+              occupancy_pct: { type: number }
+              spill_bytes: { type: integer }
+              rationale: { type: string }
+
+    PredictOpRequest:
+      type: object
+      required: [op]
+      properties:
+        op: { type: string, enum: [gemm, attention, moe, elementwise, allreduce] }
+        gpu: { type: string, enum: [h200, h100, a100, l40s], default: h200 }
+        dtype: { type: string, default: bf16 }
+        m: { type: integer }
+        n: { type: integer }
+        k: { type: integer }
+        batch: { type: integer }
+        q_len: { type: integer }
+        kv_len: { type: integer }
+        n_q_heads: { type: integer }
+        n_kv_heads: { type: integer }
+        head_dim: { type: integer }
+        kv_dtype: { type: string }
+        num_tokens: { type: integer }
+        bytes_read: { type: integer }
+        bytes_write: { type: integer }
+        is_reduction: { type: boolean }
+        msg_bytes: { type: integer }
+        num_gpus: { type: integer }
+        straggler_us: { type: number }
+        power_limit_w: { type: number }
+        node_class: { type: string, enum: [normal, slow] }
+
+    SimResult:
+      type: object
+      properties:
+        op_name: { type: string }
+        predicted_us: { type: number }
+        ci_95_us:
+          type: array
+          items: { type: number }
+        sol_us: { type: number }
+        sol_efficiency_pct: { type: number }
+        bottleneck: { type: string }
+        achieved_tflops: { type: number }
+        achieved_tb_s: { type: number }
+        effective_clock_mhz: { type: number }
+        calibration_source: { type: string }

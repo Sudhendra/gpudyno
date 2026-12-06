@@ -27,6 +27,7 @@ from .analytical import (
     simulate_gemm,
     simulate_moe,
 )
+from .api_server import create_http_server
 from .cost_sim import run_cost_simulation
 from .database import (
     DEFAULT_DB_PATH,
@@ -37,11 +38,15 @@ from .database import (
     db_stats,
     ingest_all,
 )
+from .diff import GatePolicy, diff_files, render_pr_markdown
 from .dryrun import dryrun_file
 from .hardware import H100_SXM, H200_SXM, SPECS
+from .ir_features import extract_kernel_ir_features
+from .mcp_server import GpudynoMCPServer, get_client_config_snippets
 from .ranker import evaluate_phase5_gate, evaluate_same_shape_ranking, kendall_tau_b, rank_source_files
 from .serving_sim import ServingSimConfig, simulate_serving_8xh200, translate_proxy_to_judge
-from .verifier import compare_against_receipt, write_verify_script
+from .sol import sol_headroom_file
+from .verifier import certify_receipt, compare_against_receipt, write_verify_script
 
 app = typer.Typer(
     name="gpudyno",
@@ -245,53 +250,175 @@ def cmd_dryrun(
         raise typer.Exit(1)
 
 
-@app.command("diff")
-def cmd_diff(
-    file_a: Path = typer.Argument(..., exists=True),
-    file_b: Path = typer.Argument(..., exists=True),
+@app.command("sol")
+def cmd_sol(
+    file: Path = typer.Argument(..., exists=True, help="Path to .py (PyTorch/Triton) or .cu/.ptx file"),
     dtype: str = typer.Option("bf16", "--dtype"),
+    gpu: str = typer.Option("h200", "--gpu"),
+    batch: Optional[int] = typer.Option(None, "--batch", "-b"),
+    seq: Optional[int] = typer.Option(None, "--seq"),
     m: Optional[int] = typer.Option(None, "-m"),
     n: Optional[int] = typer.Option(None, "-n"),
     k: Optional[int] = typer.Option(None, "-k"),
+    backward: bool = typer.Option(False, "--backward"),
+    entry: Optional[str] = typer.Option(None, "--entry"),
+    ast_only: bool = typer.Option(False, "--ast-only"),
+    stop_threshold: float = typer.Option(85.0, "--stop-threshold", help="SOL % threshold above which stop_optimizing=True"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Compare two candidate files on CPU with 6% H200 hardware noise-floor abstention."""
-    ra = dryrun_file(file_a, dtype=dtype, m=m, n=n, k=k)
-    rb = dryrun_file(file_b, dtype=dtype, m=m, n=n, k=k)
-    if ra.status == "CRASH_DETECTED" or rb.status == "CRASH_DETECTED":
-        verdict = "CRASH_DETECTED"
-        rel_diff = 0.0
-    else:
-        rel_diff = abs(ra.total_us - rb.total_us) / max(min(ra.total_us, rb.total_us), 1e-6)
-        abstain = rel_diff < H200_SXM.abstention_threshold
-        winner = file_a.name if ra.total_us < rb.total_us else file_b.name
-        verdict = "ABSTAIN" if abstain else f"PREFER {winner}"
-
+    """Compute Speed-of-Light (SOL) headroom and stop-optimizing guidance for engineers and AI agents."""
+    hw = SPECS.get(gpu.lower(), H200_SXM)
+    rep = sol_headroom_file(
+        file, dtype=dtype, batch=batch, seq=seq, m=m, n=n, k=k,
+        backward=backward, entry=entry, ast_only=ast_only,
+        stop_threshold_pct=stop_threshold, hw=hw,
+    )
     if json_out:
-        typer.echo(
-            json.dumps(
-                {
-                    "a": {"file": file_a.name, "status": ra.status, "trace_mode": ra.trace_mode, "us": round(ra.total_us, 2)},
-                    "b": {"file": file_b.name, "status": rb.status, "trace_mode": rb.trace_mode, "us": round(rb.total_us, 2)},
-                    "delta_pct": round(rel_diff * 100.0, 2),
-                    "noise_floor_pct": H200_SXM.abstention_threshold * 100.0,
-                    "verdict": verdict,
-                },
-                indent=2,
-            )
-        )
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+        if rep.status == "CRASH_DETECTED":
+            raise typer.Exit(1)
         return
 
-    console.print(f"  A  {file_a.name:30s}  {ra.total_us:9.2f} us  [dim]({ra.status} | {ra.trace_mode} | {ra.primary_bottleneck})[/dim]")
-    console.print(f"  B  {file_b.name:30s}  {rb.total_us:9.2f} us  [dim]({rb.status} | {rb.trace_mode} | {rb.primary_bottleneck})[/dim]")
-    if verdict == "CRASH_DETECTED":
-        console.print("  verdict      [red]CRASH_DETECTED[/red] — fix runtime error caught on CPU before comparing.")
+    prio_color = {"STOP": "green", "LOW": "cyan", "MEDIUM": "yellow", "HIGH": "red"}.get(rep.optimization_priority, "white")
+    console.print(
+        f"[bold]{Path(rep.file_path).name}[/bold]  [{prio_color}]priority={rep.optimization_priority}[/{prio_color}]  "
+        f"[dim]({rep.gpu_name} | {rep.trace_mode})[/dim]"
+    )
+    if rep.status == "CRASH_DETECTED":
+        console.print(f"  [red]crash[/red]        {rep.agent_guidance}")
         raise typer.Exit(1)
-    console.print(f"  delta        {rel_diff*100:.2f}%  [dim](H200 noise-floor threshold: {H200_SXM.abstention_threshold*100:.0f}%)[/dim]")
-    if verdict == "ABSTAIN":
-        console.print("  verdict      [yellow]ABSTAIN[/yellow] — delta is inside H200 hardware noise; run paired A/B on real GPU.")
+
+    console.print(
+        f"  overall_sol  {rep.overall_sol_pct:5.1f}%   "
+        f"[dim](pred={rep.total_predicted_us:,.1f} us | sol={rep.total_sol_us:,.1f} us | headroom={rep.max_recoverable_us:,.1f} us)[/dim]"
+    )
+    console.print(
+        f"  stop_tuning  {'YES' if rep.stop_optimizing else 'NO'}      "
+        f"[dim](threshold={rep.stop_threshold_pct:.0f}% | fusion_win={rep.fusion_recoverable_us:.1f} us)[/dim]"
+    )
+    console.print(f"  guidance     {rep.agent_guidance}")
+
+    if rep.top_targets:
+        t = _tbl("Top Optimization Targets (by Recoverable Headroom)")
+        t.add_column("OP")
+        t.add_column("PRED (us)", justify="right")
+        t.add_column("SOL %", justify="right")
+        t.add_column("HEADROOM", justify="right")
+        t.add_column("ACTION")
+        for o in rep.top_targets:
+            t.add_row(o.label, f"{o.predicted_us:,.1f}", f"{o.sol_efficiency_pct:.0f}%", f"{o.headroom_us:,.1f} us", o.recommendation)
+        console.print(t)
+
+
+@app.command("diff")
+def cmd_diff(
+    file_a: Path = typer.Argument(..., exists=True, help="Baseline file (.py, .cu, .ptx)"),
+    file_b: Path = typer.Argument(..., exists=True, help="Candidate file (.py, .cu, .ptx)"),
+    dtype: str = typer.Option("bf16", "--dtype"),
+    gpu: str = typer.Option("h200", "--gpu"),
+    batch: Optional[int] = typer.Option(None, "--batch", "-b"),
+    seq: Optional[int] = typer.Option(None, "--seq"),
+    m: Optional[int] = typer.Option(None, "-m"),
+    n: Optional[int] = typer.Option(None, "-n"),
+    k: Optional[int] = typer.Option(None, "-k"),
+    backward: bool = typer.Option(False, "--backward"),
+    entry: Optional[str] = typer.Option(None, "--entry"),
+    ast_only: bool = typer.Option(False, "--ast-only"),
+    fleet_gpus: int = typer.Option(8, "--fleet-gpus", help="Fleet GPU count for monthly $ impact"),
+    rate: Optional[float] = typer.Option(None, "--rate", help="Hourly GPU rate in USD"),
+    duty_cycle: float = typer.Option(0.70, "--duty-cycle"),
+    max_latency_regression: Optional[float] = typer.Option(None, "--max-latency-regression", help="Fail if latency regresses by > X%"),
+    max_vram_gb: Optional[float] = typer.Option(None, "--max-vram-gb", help="Fail if candidate VRAM exceeds X GB"),
+    max_vram_delta_gb: Optional[float] = typer.Option(None, "--max-vram-delta-gb", help="Fail if VRAM grows by > X GB"),
+    fail_on_oom: bool = typer.Option(False, "--fail-on-oom", help="Fail if candidate OOMs target GPU"),
+    fail_on_new_fusion_chains: bool = typer.Option(False, "--fail-on-new-fusion-chains", help="Fail if candidate adds unfused op chains"),
+    markdown: bool = typer.Option(False, "--markdown", help="Output GitHub PR Markdown report"),
+    comment_out: Optional[Path] = typer.Option(None, "--comment-out", help="Write sticky GitHub PR comment Markdown to file"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compare baseline vs candidate on CPU with 6% H200 noise-floor abstention, VRAM/cost diff, and CI gate checks."""
+    hw = SPECS.get(gpu.lower(), H200_SXM)
+    policy = GatePolicy(
+        max_latency_regression_pct=max_latency_regression,
+        max_vram_gb=max_vram_gb,
+        max_vram_delta_gb=max_vram_delta_gb,
+        fail_on_oom=fail_on_oom,
+        fail_on_crash=True,
+        fail_on_new_fusion_chains=fail_on_new_fusion_chains,
+    )
+    rep = diff_files(
+        file_a,
+        file_b,
+        dtype=dtype,
+        batch=batch,
+        seq=seq,
+        m=m,
+        n=n,
+        k=k,
+        backward=backward,
+        entry=entry,
+        ast_only=ast_only,
+        fleet_gpus=fleet_gpus,
+        hourly_rate_usd=rate,
+        duty_cycle=duty_cycle,
+        gate_policy=policy,
+        hw=hw,
+    )
+
+    md_text = render_pr_markdown(rep) if (markdown or comment_out is not None) else ""
+    if comment_out is not None:
+        comment_out.parent.mkdir(parents=True, exist_ok=True)
+        comment_out.write_text(md_text, encoding="utf-8")
+
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+        if rep.exit_code != 0:
+            raise typer.Exit(rep.exit_code)
+        return
+
+    if markdown:
+        typer.echo(md_text)
+        if rep.exit_code != 0:
+            raise typer.Exit(rep.exit_code)
+        return
+
+    console.print(
+        f"  A  {file_a.name:30s}  {rep.before.total_us:9.2f} us  {rep.before.vram_gb:6.2f} GB  "
+        f"[dim]({rep.before.status} | SOL={rep.before_sol.overall_sol_pct:.0f}% | {rep.before.primary_bottleneck})[/dim]"
+    )
+    console.print(
+        f"  B  {file_b.name:30s}  {rep.after.total_us:9.2f} us  {rep.after.vram_gb:6.2f} GB  "
+        f"[dim]({rep.after.status} | SOL={rep.after_sol.overall_sol_pct:.0f}% | {rep.after.primary_bottleneck})[/dim]"
+    )
+    if rep.verdict == "CRASH_DETECTED":
+        console.print("  verdict      [red]CRASH_DETECTED[/red] — fix runtime error caught on CPU before comparing.")
+        for r in rep.failure_reasons:
+            console.print(f"  [red]fail[/red]         {r}")
+        raise typer.Exit(rep.exit_code or 1)
+
+    console.print(
+        f"  delta        {rep.delta_us:+8.2f} us ({rep.delta_pct:+.2f}%, {rep.speedup:.2f}x)  |  "
+        f"vram {rep.vram_delta_gb:+.2f} GB  |  fleet {rep.monthly_fleet_delta_usd:+,.0f} USD/mo ({rep.fleet_gpus}x {gpu.upper()})"
+    )
+    console.print(
+        f"  fusion       chains {rep.fusion_chains_before} -> {rep.fusion_chains_after}  |  "
+        f"SOL {rep.before_sol.overall_sol_pct:.1f}% -> {rep.after_sol.overall_sol_pct:.1f}% ({rep.sol_delta_pct:+.1f} pp)"
+    )
+    if rep.verdict == "ABSTAIN":
+        console.print(
+            f"  verdict      [yellow]ABSTAIN[/yellow] — delta ({rep.symmetric_diff_pct:.1f}%) is inside "
+            f"{rep.noise_floor_pct:.0f}% H200 hardware noise; run paired A/B on real GPU."
+        )
+    elif rep.verdict == "OOM_REGRESSION":
+        console.print("  verdict      [red]OOM_REGRESSION[/red] — candidate exceeds H200 VRAM ceiling.")
     else:
-        console.print(f"  verdict      [green]{verdict}[/green] ({rel_diff*100:.1f}% predicted delta; safe to prune slower candidate offline).")
+        console.print(
+            f"  verdict      [green]{rep.verdict}[/green] ({rep.symmetric_diff_pct:.1f}% predicted delta; safe to prune slower candidate offline)."
+        )
+    for r in rep.failure_reasons:
+        console.print(f"  [red]gate_fail[/red]    {r}")
+    if rep.exit_code != 0:
+        raise typer.Exit(rep.exit_code)
 
 
 @app.command("audit")
@@ -580,17 +707,31 @@ def cmd_predict_allreduce(
 @predict_app.command("kernel")
 def cmd_predict_kernel(
     source_file: Path = typer.Argument(..., exists=True),
+    ptxas_log: Optional[Path] = typer.Option(None, "--ptxas-log", help="Optional path to saved ptxas -v output"),
+    no_ptxas: bool = typer.Option(False, "--no-ptxas", help="Skip live nvcc/ptxas invocation"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Static Hopper SM90A hazard scan of a .cu/.ptx/.py kernel file."""
-    info = analyze_kernel_source(source_file)
+    """Compiler-IR & Hopper SM90A microarchitectural analysis of a .cu/.ptx/Triton .py kernel file."""
+    log_txt = ptxas_log.read_text(errors="replace") if ptxas_log and ptxas_log.exists() else None
+    feat = extract_kernel_ir_features(source_file, run_ptxas=not no_ptxas, ptxas_log=log_txt)
     if json_out:
-        typer.echo(json.dumps(info, indent=2))
+        typer.echo(json.dumps(feat.to_dict(), indent=2))
         return
-    console.print(f"[bold]{source_file.name}[/bold]  sm90a_score={info['static_sm90a_score']:.1f}/100")
-    feats = "  ".join(f"{k}={v}" for k, v in info["features"].items())
-    console.print(f"  features     [dim]{feats}[/dim]")
-    for h in info["hazards"]:
+    console.print(
+        f"[bold]{source_file.name}[/bold]  ir_score={feat.ir_score:.1f}/100  "
+        f"[dim]({feat.kind} | {feat.analysis_mode})[/dim]"
+    )
+    console.print(
+        f"  resources    regs={feat.registers_per_thread}  smem={feat.smem_bytes/1024:.1f}KiB  "
+        f"spills={feat.spill_bytes}B  occ={feat.theoretical_occupancy_pct:.0f}% ({feat.max_ctas_per_sm} CTA/SM)"
+    )
+    console.print(
+        f"  instructions wgmma={feat.wgmma_ops}  legacy_mma={feat.legacy_mma_ops}  tma={feat.tma_ops}  "
+        f"fences={feat.gpu_fences}  membars={feat.membars}  atomics={feat.atomics}"
+    )
+    for s in feat.strengths:
+        console.print(f"  [green]good[/green]         {s}")
+    for h in feat.hazards:
         console.print(f"  [yellow]trap[/yellow]         {h}")
 
 
@@ -662,15 +803,18 @@ def cmd_rank(
     if files:
         ranked = rank_source_files([str(f) for f in files])
         if json_out:
-            typer.echo(json.dumps([vars(r) for r in ranked], indent=2))
+            typer.echo(json.dumps([r.to_dict() for r in ranked], indent=2))
             return
-        t = _tbl("Static SM90A Candidate Ranking")
+        t = _tbl("Hopper SM90A Compiler-IR Candidate Ranking")
         t.add_column("#", justify="right")
         t.add_column("FILE")
         t.add_column("SCORE", justify="right")
+        t.add_column("OCC %", justify="right")
+        t.add_column("SPILLS", justify="right")
         t.add_column("DECISION")
         for i, r in enumerate(ranked, 1):
-            t.add_row(str(i), Path(r.name).name, f"{r.predicted_score:.1f}", r.decision)
+            occ_s = f"{r.occupancy_pct:.0f}%" if r.occupancy_pct is not None else "-"
+            t.add_row(str(i), Path(r.name).name, f"{r.predicted_score:.1f}", occ_s, f"{r.spill_bytes}B", r.decision)
         console.print(t)
         return
 
@@ -770,8 +914,72 @@ def cmd_verify_script(
     """Generate standalone PyTorch + NVML bare-metal H200 verification & node-certification script."""
     p = write_verify_script(out)
     console.print(f"wrote {p.resolve()}")
-    console.print(f"  run on H200:  python3 {p} --out h200_measured_receipt.json")
+    console.print(f"  quick probe:  python3 {p} --out h200_measured_receipt.json")
+    console.print(f"  full soak:    python3 {p} --soak 60 --out h200_certified_receipt.json")
+    console.print("  certify:      gpudyno certify h200_certified_receipt.json")
     console.print("  score error:  gpudyno compare h200_measured_receipt.json")
+
+
+@app.command("certify")
+def cmd_certify(
+    receipt: Path = typer.Argument(..., exists=True, help="JSON receipt produced by verify_h200.py"),
+    fail_on_lemon: bool = typer.Option(False, "--fail-on-lemon", help="Exit with code 1 if verdict is LEMON"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Issue a tamper-evident PASS / DEGRADED / LEMON cloud GPU hardware certificate from a receipt."""
+    cert = certify_receipt(receipt)
+    if json_out:
+        typer.echo(json.dumps(cert, indent=2))
+        if fail_on_lemon and cert["verdict"] == "LEMON":
+            raise typer.Exit(1)
+        return
+
+    vcol = {"PASS": "green", "DEGRADED": "yellow", "LEMON": "red"}.get(cert["verdict"], "white")
+    gpu_name = cert["machine"].get("gpu_name", "Unknown GPU")
+    console.print(
+        f"[bold]{gpu_name}[/bold]  [{vcol}]{cert['verdict']}[/{vcol}]  [dim]({cert['grade']})[/dim]"
+    )
+    console.print(
+        f"  sha256       {cert['receipt_sha256']}  [dim](signature_valid={cert['signature_valid']})[/dim]"
+    )
+    t = _tbl("Hardware & Pre-Flight Checks")
+    t.add_column("CHECK")
+    t.add_column("STATUS")
+    t.add_column("VALUE")
+    t.add_column("THRESHOLD")
+    for ch in cert["checks"]:
+        scol = {"PASS": "green", "WARN": "yellow", "FAIL": "red", "INFO": "dim"}.get(ch["status"], "white")
+        t.add_row(ch["name"], f"[{scol}]{ch['status']}[/{scol}]", str(ch.get("value", ch.get("detail", ""))), str(ch.get("threshold", "-")))
+    console.print(t)
+    console.print(f"  summary      {cert['refund_summary']}")
+    if fail_on_lemon and cert["verdict"] == "LEMON":
+        raise typer.Exit(1)
+
+
+@app.command("mcp")
+def cmd_mcp(
+    print_config: bool = typer.Option(False, "--print-config", help="Print MCP client config for Claude Code, Cursor, and Codex"),
+) -> None:
+    """Start the gpudyno Model Context Protocol (MCP) stdio server for AI coding agents."""
+    if print_config:
+        typer.echo(json.dumps(get_client_config_snippets(), indent=2))
+        return
+    server = GpudynoMCPServer()
+    server.serve_stdio()
+
+
+@app.command("api")
+def cmd_api(
+    host: str = typer.Option("127.0.0.1", "--host"),
+    port: int = typer.Option(8787, "--port"),
+) -> None:
+    """Start the local gpudyno HTTP REST API server (used by Scalar Docs interactive playground)."""
+    srv = create_http_server(host=host, port=port)
+    console.print(f"[bold]gpudyno API[/bold] listening on http://{host}:{port}  [dim](CORS enabled for Scalar Docs)[/dim]")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        srv.shutdown()
 
 
 @app.command("compare")

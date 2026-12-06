@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  test:
+    name: Unit, CLI, MCP, and Gate Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install CPU PyTorch and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install -e . pytest
+
+      - name: Run full pytest suite
+        run: pytest -v
+
+      - name: Verify CLI & MCP config smoke checks
+        run: |
+          gpudyno roofline
+          gpudyno sol examples/sample_transformer_block.py --json
+          gpudyno diff examples/sample_transformer_block.py examples/sample_unfused_block.py --markdown
+          gpudyno mcp --print-config

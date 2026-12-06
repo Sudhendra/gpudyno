@@ -1,0 +1,33 @@
+name: gpudyno Pre-Flight GPU PR Gate
+
+on:
+  pull_request:
+    paths:
+      - "examples/**/*.py"
+      - "examples/**/*.cu"
+      - "models/**/*.py"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  h200-preflight-gate:
+    name: Zero-GPU H200 Regression Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gpudyno PR Gate
+        uses: ./.github/actions/gpudyno-gate
+        with:
+          target-file: examples/sample_transformer_block.py
+          dtype: bf16
+          max-latency-regression: "6.0"
+          fail-on-oom: "true"
+          fail-on-new-fusion-chains: "true"
+          fleet-gpus: "8"
+          hourly-rate: "4.54"

@@ -1,0 +1,724 @@
+"""Production Model Context Protocol (MCP) Server for gpudyno.
+
+Implements the official MCP JSON-RPC 2.0 stdio transport (protocol 2024-11-05 and
+2025-03-26) with zero external SDK fragility:
+- Strict stdout isolation: user Python scripts traced under FakeTensorMode have stdout
+  redirected to a buffer so stray `print()` calls NEVER corrupt the JSON-RPC stream.
+- All diagnostic logging goes strictly to stderr.
+- Supports BOTH file paths (`file_path`) AND inline source snippets (`code` + `filename`)
+  so AI coding agents (Claude Code, Cursor, Codex, RL kernel loops) can evaluate
+  candidate optimizations in <50 ms without cluttering the repo.
+- Exposes 8 tools and 2 read-only resources with full JSON Schema validation.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import traceback
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Callable, TextIO
+
+from . import __version__
+from .advisor import MODEL_CATALOG, evaluate_workload_sizing
+from .analytical import (
+    simulate_allreduce,
+    simulate_attention,
+    simulate_elementwise,
+    simulate_gemm,
+    simulate_moe,
+)
+from .diff import GatePolicy, diff_files, render_pr_markdown
+from .dryrun import dryrun_file
+from .hardware import DEFAULT_HOURLY_RATES, H200_SXM, SPECS
+from .ir_features import extract_kernel_ir_features
+from .ranker import rank_source_files
+from .sol import sol_headroom_file
+from .verifier import certify_receipt, compare_against_receipt
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+
+JSONRPC_PARSE_ERROR = -32700
+JSONRPC_INVALID_REQUEST = -32600
+JSONRPC_METHOD_NOT_FOUND = -32601
+JSONRPC_INVALID_PARAMS = -32602
+JSONRPC_INTERNAL_ERROR = -32603
+
+
+@contextlib.contextmanager
+def _materialize_source(
+    file_path: str | None = None,
+    code: str | None = None,
+    filename: str = "candidate.py",
+):
+    """Resolve either an existing file path or materialize inline `code` into a temp file."""
+    if file_path:
+        p = Path(file_path).expanduser().resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"File not found: {file_path}")
+        yield p
+        return
+    if code is not None:
+        safe_name = Path(filename or "candidate.py").name
+        if not safe_name or safe_name in (".", ".."):
+            safe_name = "candidate.py"
+        with tempfile.TemporaryDirectory(prefix="gpudyno_mcp_") as td:
+            p = Path(td) / safe_name
+            p.write_text(code, encoding="utf-8")
+            yield p
+            return
+    raise ValueError("Must provide either 'file_path' or 'code'.")
+
+
+def _get_hw(gpu: str | None = None):
+    if not gpu:
+        return H200_SXM
+    key = gpu.lower()
+    if key not in SPECS:
+        raise ValueError(f"Unsupported GPU '{gpu}'. Choose from: {', '.join(SPECS.keys())}")
+    return SPECS[key]
+
+
+def _tool_dryrun_script(args: dict[str, Any]) -> dict[str, Any]:
+    hw = _get_hw(args.get("gpu"))
+    with _materialize_source(args.get("file_path"), args.get("code"), args.get("filename", "model.py")) as p:
+        rep = dryrun_file(
+            p,
+            dtype=str(args.get("dtype", "bf16")),
+            batch=args.get("batch"),
+            seq=args.get("seq"),
+            m=args.get("m"),
+            n=args.get("n"),
+            k=args.get("k"),
+            steps=int(args.get("steps", 1000)),
+            backward=bool(args.get("backward", False)),
+            entry=args.get("entry"),
+            ast_only=bool(args.get("ast_only", False)),
+            hw=hw,
+        )
+    return rep.to_dict()
+
+
+def _tool_sol_headroom(args: dict[str, Any]) -> dict[str, Any]:
+    hw = _get_hw(args.get("gpu"))
+    with _materialize_source(args.get("file_path"), args.get("code"), args.get("filename", "model.py")) as p:
+        rep = sol_headroom_file(
+            p,
+            dtype=str(args.get("dtype", "bf16")),
+            batch=args.get("batch"),
+            seq=args.get("seq"),
+            m=args.get("m"),
+            n=args.get("n"),
+            k=args.get("k"),
+            backward=bool(args.get("backward", False)),
+            entry=args.get("entry"),
+            ast_only=bool(args.get("ast_only", False)),
+            stop_threshold_pct=float(args.get("stop_threshold_pct", 85.0)),
+            hw=hw,
+        )
+    return rep.to_dict()
+
+
+def _tool_diff_variants(args: dict[str, Any]) -> dict[str, Any]:
+    hw = _get_hw(args.get("gpu"))
+    policy = GatePolicy(
+        max_latency_regression_pct=args.get("max_latency_regression_pct"),
+        max_vram_gb=args.get("max_vram_gb"),
+        max_vram_delta_gb=args.get("max_vram_delta_gb"),
+        fail_on_oom=bool(args.get("fail_on_oom", False)),
+        fail_on_crash=True,
+        fail_on_new_fusion_chains=bool(args.get("fail_on_new_fusion_chains", False)),
+    )
+    with _materialize_source(
+        args.get("before_path"), args.get("before_code"), args.get("before_filename", "before.py")
+    ) as pa, _materialize_source(
+        args.get("after_path"), args.get("after_code"), args.get("after_filename", "after.py")
+    ) as pb:
+        rep = diff_files(
+            pa,
+            pb,
+            dtype=str(args.get("dtype", "bf16")),
+            batch=args.get("batch"),
+            seq=args.get("seq"),
+            m=args.get("m"),
+            n=args.get("n"),
+            k=args.get("k"),
+            backward=bool(args.get("backward", False)),
+            entry=args.get("entry"),
+            fleet_gpus=int(args.get("fleet_gpus", 8)),
+            hourly_rate_usd=args.get("hourly_rate_usd"),
+            gate_policy=policy,
+            hw=hw,
+        )
+    out = rep.to_dict()
+    if args.get("include_markdown"):
+        out["markdown"] = render_pr_markdown(rep)
+    return out
+
+
+def _tool_rank_kernels(args: dict[str, Any]) -> dict[str, Any]:
+    hw = _get_hw(args.get("gpu"))
+    file_paths = args.get("file_paths") or []
+    inline_candidates = args.get("candidates") or []
+    ptxas_logs = args.get("ptxas_logs") or {}
+
+    if not file_paths and not inline_candidates:
+        raise ValueError("Provide either 'file_paths' (list of paths) or 'candidates' (list of {name, code}).")
+
+    with tempfile.TemporaryDirectory(prefix="gpudyno_rank_") as td:
+        paths: list[str] = []
+        mapped_logs: dict[str, str] = {}
+        name_map: dict[str, str] = {}
+
+        for fp in file_paths:
+            p = Path(fp).expanduser().resolve()
+            if not p.exists():
+                raise FileNotFoundError(f"Kernel file not found: {fp}")
+            paths.append(str(p))
+            name_map[str(p)] = fp
+            if fp in ptxas_logs:
+                mapped_logs[str(p)] = ptxas_logs[fp]
+
+        for idx, cand in enumerate(inline_candidates):
+            cname = Path(cand.get("name") or f"cand_{idx}.cu").name
+            p = Path(td) / f"{idx}_{cname}"
+            p.write_text(str(cand.get("code", "")), encoding="utf-8")
+            paths.append(str(p))
+            name_map[str(p)] = cand.get("name") or cname
+            if cand.get("ptxas_log"):
+                mapped_logs[str(p)] = str(cand["ptxas_log"])
+
+        ranked = rank_source_files(paths, hw=hw, ptxas_logs=mapped_logs or None)
+        out_items = []
+        for r in ranked:
+            d = r.to_dict()
+            d["name"] = name_map.get(r.name, Path(r.name).name)
+            out_items.append(d)
+
+    return {
+        "gpu": hw.name,
+        "noise_floor_pct": hw.abstention_threshold * 100.0,
+        "ranked": out_items,
+    }
+
+
+def _tool_analyze_kernel(args: dict[str, Any]) -> dict[str, Any]:
+    hw = _get_hw(args.get("gpu"))
+    with _materialize_source(args.get("file_path"), args.get("code"), args.get("filename", "kernel.cu")) as p:
+        feat = extract_kernel_ir_features(
+            p,
+            hw=hw,
+            run_ptxas=bool(args.get("run_ptxas", True)),
+            ptxas_log=args.get("ptxas_log"),
+        )
+    return feat.to_dict()
+
+
+def _tool_predict_op(args: dict[str, Any]) -> dict[str, Any]:
+    op = str(args.get("op", "")).lower()
+    hw = _get_hw(args.get("gpu"))
+    if op == "gemm":
+        for req in ("m", "n", "k"):
+            if req not in args or args[req] is None:
+                raise ValueError(f"gemm requires integer parameter '{req}'.")
+        res = simulate_gemm(
+            m=int(args["m"]),
+            n=int(args["n"]),
+            k=int(args["k"]),
+            dtype=str(args.get("dtype", "bf16")),
+            batch=int(args.get("batch", 1)),
+            use_graph=bool(args.get("use_graph", True)),
+            cold_l2=bool(args.get("cold_l2", True)),
+            power_limit_w=float(args.get("power_limit_w", hw.tdp_watts)),
+            node_class=str(args.get("node_class", "normal")),
+            split_k=args.get("split_k"),
+            hw=hw,
+        )
+    elif op == "attention":
+        res = simulate_attention(
+            batch=int(args.get("batch", 1)),
+            q_len=int(args.get("q_len", 1)),
+            kv_len=int(args.get("kv_len", 8192)),
+            n_q_heads=int(args.get("n_q_heads", 32)),
+            n_kv_heads=int(args.get("n_kv_heads", 8)),
+            head_dim=int(args.get("head_dim", 128)),
+            dtype=str(args.get("dtype", "bf16")),
+            kv_dtype=str(args.get("kv_dtype", "fp8")),
+            sliding_window=args.get("sliding_window"),
+            power_limit_w=float(args.get("power_limit_w", hw.tdp_watts)),
+            node_class=str(args.get("node_class", "normal")),
+            hw=hw,
+        )
+    elif op == "moe":
+        res = simulate_moe(
+            num_tokens=int(args.get("num_tokens", 32)),
+            hidden_dim=int(args.get("hidden_dim", 8192)),
+            inter_dim=int(args.get("inter_dim", 1536)),
+            num_experts=int(args.get("num_experts", 256)),
+            top_k=int(args.get("top_k", 8)),
+            ep_size=int(args.get("ep_size", 8)),
+            weight_dtype=str(args.get("weight_dtype", "nvfp4")),
+            routing=str(args.get("routing", "real_skewed")),
+            power_limit_w=float(args.get("power_limit_w", hw.tdp_watts)),
+            node_class=str(args.get("node_class", "normal")),
+            hw=hw,
+        )
+    elif op == "elementwise":
+        res = simulate_elementwise(
+            bytes_read=int(args.get("bytes_read", 67108864)),
+            bytes_write=int(args.get("bytes_write", 67108864)),
+            is_reduction=bool(args.get("is_reduction", False)),
+            cold_l2=bool(args.get("cold_l2", True)),
+            node_class=str(args.get("node_class", "normal")),
+            hw=hw,
+        )
+    elif op == "allreduce":
+        res = simulate_allreduce(
+            msg_bytes=int(args.get("msg_bytes", 131072)),
+            num_gpus=int(args.get("num_gpus", 8)),
+            algo=str(args.get("algo", "2shot_pull")),
+            include_straggler_us=float(args.get("straggler_us", 0.0)),
+            hw=hw,
+        )
+    else:
+        raise ValueError(f"Unsupported op '{op}'. Choose from: gemm, attention, moe, elementwise, allreduce.")
+    return res.to_dict()
+
+
+def _tool_size_workload(args: dict[str, Any]) -> dict[str, Any]:
+    rep = evaluate_workload_sizing(
+        model_name=str(args.get("model", "llama-3-70b")),
+        dtype=args.get("dtype"),
+        users=int(args.get("users", 8)),
+        context_len=int(args.get("context_len", 8192)),
+        hours=float(args.get("hours", 4.0)),
+        params_b=args.get("params_b"),
+    )
+    return rep.to_dict()
+
+
+def _tool_certify_receipt(args: dict[str, Any]) -> dict[str, Any]:
+    rp = args.get("receipt_path")
+    if not rp:
+        raise ValueError("Missing required parameter 'receipt_path'.")
+    p = Path(rp).expanduser().resolve()
+    if not p.exists():
+        raise FileNotFoundError(f"Receipt file not found: {rp}")
+    if args.get("include_sim_comparison", True):
+        return compare_against_receipt(p)
+    return certify_receipt(p)
+
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "dryrun_script",
+        "description": (
+            "Zero-GPU CPU dry-run of a PyTorch/Triton/CUDA file or inline code snippet on H200 SXM. "
+            "Catches shape/dtype crashes, computes exact VRAM breakdown and OOM risk, predicts step latency "
+            "with 95% confidence intervals, and detects unfused elementwise chains."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Path to .py, .cu, or .ptx file."},
+                "code": {"type": "string", "description": "Inline Python/CUDA/PTX code snippet (alternative to file_path)."},
+                "filename": {"type": "string", "description": "Filename extension hint for inline code (default: model.py)."},
+                "dtype": {"type": "string", "enum": ["bf16", "fp16", "fp8", "fp32"], "default": "bf16"},
+                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "batch": {"type": "integer"},
+                "seq": {"type": "integer"},
+                "m": {"type": "integer"},
+                "n": {"type": "integer"},
+                "k": {"type": "integer"},
+                "steps": {"type": "integer", "default": 1000},
+                "backward": {"type": "boolean", "default": False},
+                "entry": {"type": "string"},
+                "ast_only": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "sol_headroom",
+        "description": (
+            "Compute Speed-of-Light (SOL) hardware headroom and a stop_optimizing budget decision for a PyTorch "
+            "or CUDA workload. Tells AI coding agents whether further kernel tuning has real headroom or whether "
+            "the workload is already near H200 physical limits."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "code": {"type": "string"},
+                "filename": {"type": "string", "default": "model.py"},
+                "dtype": {"type": "string", "default": "bf16"},
+                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "batch": {"type": "integer"},
+                "seq": {"type": "integer"},
+                "m": {"type": "integer"},
+                "n": {"type": "integer"},
+                "k": {"type": "integer"},
+                "backward": {"type": "boolean", "default": False},
+                "stop_threshold_pct": {"type": "number", "default": 85.0},
+            },
+        },
+    },
+    {
+        "name": "diff_variants",
+        "description": (
+            "Compare baseline vs candidate implementations (files or inline code) on CPU with H200 6% hardware "
+            "noise-floor abstention, peak VRAM/OOM diff, fusion chain diff, fleet $/month impact, and optional CI gate checks."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "before_path": {"type": "string"},
+                "after_path": {"type": "string"},
+                "before_code": {"type": "string"},
+                "after_code": {"type": "string"},
+                "before_filename": {"type": "string", "default": "before.py"},
+                "after_filename": {"type": "string", "default": "after.py"},
+                "dtype": {"type": "string", "default": "bf16"},
+                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "batch": {"type": "integer"},
+                "seq": {"type": "integer"},
+                "backward": {"type": "boolean", "default": False},
+                "fleet_gpus": {"type": "integer", "default": 8},
+                "max_latency_regression_pct": {"type": "number"},
+                "max_vram_gb": {"type": "number"},
+                "fail_on_oom": {"type": "boolean", "default": False},
+                "include_markdown": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "rank_kernels",
+        "description": (
+            "Rank 2+ CUDA, PTX, or Triton kernel candidates for the same shape using Hopper SM90A compiler-IR "
+            "features (ptxas registers/spills/SMEM, occupancy, WGMMA/TMA, Triton tile configs) with honest abstention."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_paths": {"type": "array", "items": {"type": "string"}},
+                "candidates": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "code": {"type": "string"},
+                            "ptxas_log": {"type": "string"},
+                        },
+                        "required": ["name", "code"],
+                    },
+                },
+                "ptxas_logs": {"type": "object", "additionalProperties": {"type": "string"}},
+                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+            },
+        },
+    },
+    {
+        "name": "analyze_kernel",
+        "description": (
+            "Extract Hopper SM90A compiler-IR & microarchitectural features (ptxas registers/spills/SMEM, "
+            "occupancy, WGMMA vs legacy MMA, TMA, Triton autotune tile configs, hazards) for a single kernel."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "code": {"type": "string"},
+                "filename": {"type": "string", "default": "kernel.cu"},
+                "ptxas_log": {"type": "string"},
+                "run_ptxas": {"type": "boolean", "default": True},
+                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+            },
+        },
+    },
+    {
+        "name": "predict_op",
+        "description": (
+            "Simulate a single GPU operator (gemm, attention, moe, elementwise, allreduce) on calibrated "
+            "H200/H100/A100/L40S physics models with 95% confidence intervals and bottleneck breakdown."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["op"],
+            "properties": {
+                "op": {"type": "string", "enum": ["gemm", "attention", "moe", "elementwise", "allreduce"]},
+                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "dtype": {"type": "string", "default": "bf16"},
+                "m": {"type": "integer"},
+                "n": {"type": "integer"},
+                "k": {"type": "integer"},
+                "batch": {"type": "integer"},
+                "q_len": {"type": "integer"},
+                "kv_len": {"type": "integer"},
+                "n_q_heads": {"type": "integer"},
+                "n_kv_heads": {"type": "integer"},
+                "head_dim": {"type": "integer"},
+                "kv_dtype": {"type": "string"},
+                "num_tokens": {"type": "integer"},
+                "hidden_dim": {"type": "integer"},
+                "inter_dim": {"type": "integer"},
+                "num_experts": {"type": "integer"},
+                "top_k": {"type": "integer"},
+                "ep_size": {"type": "integer"},
+                "weight_dtype": {"type": "string"},
+                "routing": {"type": "string"},
+                "bytes_read": {"type": "integer"},
+                "bytes_write": {"type": "integer"},
+                "is_reduction": {"type": "boolean"},
+                "msg_bytes": {"type": "integer"},
+                "num_gpus": {"type": "integer"},
+                "straggler_us": {"type": "number"},
+                "power_limit_w": {"type": "number"},
+                "node_class": {"type": "string", "enum": ["normal", "slow"]},
+            },
+        },
+    },
+    {
+        "name": "size_workload",
+        "description": (
+            "Compare H200, H100, A100, and L40S configurations for an LLM serving workload (VRAM fit, "
+            "KV-cache budget, TTFT, tok/s/user, hourly cost, and $/1M tokens)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model": {"type": "string", "default": "llama-3-70b"},
+                "dtype": {"type": "string"},
+                "users": {"type": "integer", "default": 8},
+                "context_len": {"type": "integer", "default": 8192},
+                "hours": {"type": "number", "default": 4.0},
+                "params_b": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "certify_receipt",
+        "description": (
+            "Verify a bare-metal verify_h200.py JSON receipt: checks SHA-256 integrity, HBM3e bandwidth, "
+            "thermal soak droop, ECC SBE/DBE deltas, PCIe/Disk I/O, and scores simulator accuracy (MAPE/tau)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["receipt_path"],
+            "properties": {
+                "receipt_path": {"type": "string"},
+                "include_sim_comparison": {"type": "boolean", "default": True},
+            },
+        },
+    },
+]
+
+TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "dryrun_script": _tool_dryrun_script,
+    "sol_headroom": _tool_sol_headroom,
+    "diff_variants": _tool_diff_variants,
+    "rank_kernels": _tool_rank_kernels,
+    "analyze_kernel": _tool_analyze_kernel,
+    "predict_op": _tool_predict_op,
+    "size_workload": _tool_size_workload,
+    "certify_receipt": _tool_certify_receipt,
+}
+
+RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "uri": "gpudyno://hardware/specs",
+        "name": "Calibrated GPU Hardware Specs",
+        "description": "Empirical H200 SXM, H100 SXM5, A100 80GB, and L40S specs, HBM3e curves, and noise floors.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "gpudyno://models/catalog",
+        "name": "LLM Sizing Model Catalog",
+        "description": "Pre-configured open-weight LLM architectures supported by size_workload.",
+        "mimeType": "application/json",
+    },
+]
+
+
+def _read_resource(uri: str) -> dict[str, Any]:
+    if uri == "gpudyno://hardware/specs":
+        specs_payload = {
+            key: {
+                "name": spec.name,
+                "arch": spec.arch,
+                "sm_count": spec.sm_count,
+                "hbm_capacity_gb": spec.hbm_capacity_gb,
+                "hbm_peak_tb_s": spec.hbm_peak_tb_s,
+                "l2_cache_mib": round(spec.l2_cache_bytes / (1024 * 1024), 1),
+                "sustained_tflops": spec.sustained_tflops,
+                "abstention_threshold_pct": spec.abstention_threshold * 100.0,
+                "default_hourly_usd": DEFAULT_HOURLY_RATES.get(key),
+            }
+            for key, spec in SPECS.items()
+        }
+        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(specs_payload, indent=2)}
+    if uri == "gpudyno://models/catalog":
+        cat_payload = {k: asdict(v) for k, v in MODEL_CATALOG.items()}
+        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(cat_payload, indent=2)}
+    raise KeyError(f"Unknown resource URI: {uri}")
+
+
+class GpudynoMCPServer:
+    """Stateful JSON-RPC 2.0 MCP server handling stdio requests cleanly."""
+
+    def __init__(self) -> None:
+        self.initialized = False
+        self.protocol_version = DEFAULT_PROTOCOL_VERSION
+
+    def handle_message(self, msg: Any) -> dict[str, Any] | None:
+        """Process a single parsed JSON-RPC 2.0 message. Returns a response dict or None for notifications."""
+        if not isinstance(msg, dict):
+            return self._error(None, JSONRPC_INVALID_REQUEST, "JSON-RPC message must be an object.")
+
+        req_id = msg.get("id")
+        is_notification = "id" not in msg
+        method = msg.get("method")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        if msg.get("jsonrpc") != "2.0" or not isinstance(method, str):
+            return None if is_notification else self._error(req_id, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC 2.0 request.")
+
+        # Notifications do not receive responses per JSON-RPC 2.0
+        if method == "notifications/initialized":
+            self.initialized = True
+            return None
+        if method.startswith("notifications/"):
+            return None
+
+        if method == "initialize":
+            client_ver = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
+            self.protocol_version = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
+            return self._result(
+                req_id,
+                {
+                    "protocolVersion": self.protocol_version,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
+                    "serverInfo": {
+                        "name": "gpudyno",
+                        "version": __version__,
+                    },
+                },
+            )
+
+        if method == "ping":
+            return self._result(req_id, {})
+
+        if method == "tools/list":
+            return self._result(req_id, {"tools": TOOL_DEFINITIONS})
+
+        if method == "tools/call":
+            tool_name = params.get("name")
+            tool_args = params.get("arguments")
+            if not isinstance(tool_name, str) or tool_name not in TOOL_HANDLERS:
+                return self._error(req_id, JSONRPC_INVALID_PARAMS, f"Unknown tool: {tool_name}")
+            if tool_args is None:
+                tool_args = {}
+            if not isinstance(tool_args, dict):
+                return self._error(req_id, JSONRPC_INVALID_PARAMS, "Tool 'arguments' must be a JSON object.")
+
+            # Isolate stdout during tool execution so user print() statements never corrupt stdio JSON-RPC
+            captured_stdout = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(captured_stdout):
+                    payload = TOOL_HANDLERS[tool_name](tool_args)
+                return self._result(
+                    req_id,
+                    {
+                        "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                        "structuredContent": payload,
+                        "isError": False,
+                    },
+                )
+            except Exception as exc:
+                err_payload = {
+                    "error": type(exc).__name__,
+                    "message": str(exc),
+                }
+                return self._result(
+                    req_id,
+                    {
+                        "content": [{"type": "text", "text": json.dumps(err_payload, indent=2)}],
+                        "isError": True,
+                    },
+                )
+
+        if method == "resources/list":
+            return self._result(req_id, {"resources": RESOURCE_DEFINITIONS})
+
+        if method == "resources/read":
+            uri = params.get("uri")
+            if not isinstance(uri, str):
+                return self._error(req_id, JSONRPC_INVALID_PARAMS, "Missing required 'uri' parameter.")
+            try:
+                res = _read_resource(uri)
+                return self._result(req_id, {"contents": [res]})
+            except KeyError as exc:
+                return self._error(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+
+        return None if is_notification else self._error(req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}")
+
+    @staticmethod
+    def _result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    @staticmethod
+    def _error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+    def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None, stderr: TextIO | None = None) -> None:
+        """Run the newline-delimited JSON-RPC 2.0 MCP stdio loop until EOF."""
+        in_stream = stdin or sys.stdin
+        out_stream = stdout or sys.stdout
+        err_stream = stderr or sys.stderr
+
+        for raw_line in in_stream:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                resp = self._error(None, JSONRPC_PARSE_ERROR, f"Invalid JSON: {exc}")
+                out_stream.write(json.dumps(resp) + "\n")
+                out_stream.flush()
+                continue
+
+            try:
+                resp = self.handle_message(msg)
+            except Exception as exc:  # pragma: no cover - safety net
+                err_stream.write(f"[gpudyno-mcp] unhandled error: {traceback.format_exc()}\n")
+                err_stream.flush()
+                req_id = msg.get("id") if isinstance(msg, dict) else None
+                resp = self._error(req_id, JSONRPC_INTERNAL_ERROR, str(exc)) if req_id is not None else None
+
+            if resp is not None:
+                out_stream.write(json.dumps(resp) + "\n")
+                out_stream.flush()
+
+
+def get_client_config_snippets() -> dict[str, Any]:
+    """Return ready-to-paste MCP client configuration JSON for Claude Code, Cursor, and Codex."""
+    return {
+        "claude_code_cli": "claude mcp add gpudyno -- gpudyno mcp",
+        "claude_desktop_or_cursor_mcp_json": {
+            "mcpServers": {
+                "gpudyno": {
+                    "command": "gpudyno",
+                    "args": ["mcp"],
+                }
+            }
+        },
+        "codex_toml": '[mcp_servers.gpudyno]\ncommand = "gpudyno"\nargs = ["mcp"]',
+    }

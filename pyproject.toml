@@ -1,7 +1,7 @@
 [project]
 name = "gpudyno"
-version = "0.1.0"
-description = "NVIDIA H200 SXM GPU simulator, zero-GPU CPU dry-run pre-flight CLI, and bare-metal hardware certifier"
+version = "0.2.0"
+description = "NVIDIA H200 SXM performance oracle, zero-GPU CPU dry-run/CI gate, MCP agent server, and bare-metal hardware certifier"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

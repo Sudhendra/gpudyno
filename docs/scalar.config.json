@@ -1,0 +1,57 @@
+{
+  "$schema": "https://registry.scalar.com/@scalar/schemas/config",
+  "scalar": "2.0.0",
+  "info": {
+    "title": "gpudyno Documentation",
+    "description": "Zero-GPU NVIDIA H200 SXM performance oracle, AI-agent Speed-of-Light pruner, GitHub Actions CI gate, MCP server, and bare-metal cloud GPU certifier."
+  },
+  "siteConfig": {
+    "theme": "default",
+    "darkMode": true,
+    "hideClientButton": false
+  },
+  "navigation": {
+    "routes": {
+      "/": {
+        "title": "Getting Started",
+        "type": "page",
+        "filepath": "guides/getting-started.md"
+      },
+      "/cli": {
+        "title": "CLI Reference",
+        "type": "page",
+        "filepath": "guides/cli-reference.md"
+      },
+      "/sol-and-diff": {
+        "title": "SOL Headroom & Diff",
+        "type": "page",
+        "filepath": "guides/sol-and-diff.md"
+      },
+      "/mcp-agents": {
+        "title": "MCP Server for AI Agents",
+        "type": "page",
+        "filepath": "guides/mcp-agents.md"
+      },
+      "/github-actions-ci": {
+        "title": "GitHub Actions CI Gate",
+        "type": "page",
+        "filepath": "guides/github-actions-ci.md"
+      },
+      "/hardware-certifier": {
+        "title": "Cloud Hardware Certifier",
+        "type": "page",
+        "filepath": "guides/hardware-certifier.md"
+      },
+      "/architecture": {
+        "title": "Architecture & Accuracy",
+        "type": "page",
+        "filepath": "guides/architecture-and-accuracy.md"
+      },
+      "/api-reference": {
+        "title": "API Reference",
+        "type": "reference",
+        "source": "./openapi.yaml"
+      }
+    }
+  }
+}
