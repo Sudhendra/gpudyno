@@ -1,17 +1,19 @@
-"""Zero-dependency local HTTP REST API for gpudyno (powers Scalar Docs interactive playground).
+"""Zero-dependency HTTP REST API + Static Web Playground & Scalar Docs server for gpudyno.
 
-Start locally:
+Start locally (serves Web Playground at `/`, Scalar Docs at `/docs/`, and API at `/v1/*`):
     gpudyno api --host 127.0.0.1 --port 8787
 
-Every endpoint maps 1:1 to `docs/openapi.yaml` and includes CORS headers so developers
-can execute live H200 simulations directly inside Scalar Docs.
+Every `/v1/*` endpoint maps 1:1 to `docs/openapi.yaml` and includes CORS headers so developers
+can execute live H200 simulations directly inside Scalar Docs or the browser playground.
 """
 
 from __future__ import annotations
 
 import json
+import mimetypes
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -29,6 +31,8 @@ from .mcp_server import (
     _tool_sol_headroom,
 )
 
+MAX_POST_BYTES = 256 * 1024  # 256 KiB safety cap for public playground hosting
+
 POST_ROUTES = {
     "/v1/dryrun": _tool_dryrun_script,
     "/v1/sol": _tool_sol_headroom,
@@ -41,8 +45,47 @@ POST_ROUTES = {
 }
 
 
+def _repo_root() -> Path:
+    # src/gpudyno/api_server.py -> repo root is 2 parents up from src/
+    here = Path(__file__).resolve()
+    for parent in (here.parents[2], Path.cwd()):
+        if (parent / "web").is_dir() or (parent / "docs").is_dir():
+            return parent
+    return Path.cwd()
+
+
+def resolve_static_asset(url_path: str, root_dir: Path | None = None) -> tuple[Path, str] | None:
+    """Safely resolve a static file under `web/` or `docs/` with strict path-traversal checks."""
+    base = (root_dir or _repo_root()).resolve()
+    clean = urlparse(url_path).path
+
+    if clean == "/docs" or clean == "/docs/":
+        target_dir = (base / "docs").resolve()
+        candidate = (target_dir / "index.html").resolve()
+    elif clean.startswith("/docs/"):
+        target_dir = (base / "docs").resolve()
+        rel = clean[len("/docs/"):].lstrip("/")
+        candidate = (target_dir / rel).resolve()
+    else:
+        target_dir = (base / "web").resolve()
+        rel = "index.html" if clean in ("", "/") else clean.lstrip("/")
+        candidate = (target_dir / rel).resolve()
+
+    if not candidate.is_relative_to(target_dir) or not candidate.is_file():
+        return None
+
+    ctype, _ = mimetypes.guess_type(str(candidate))
+    if candidate.suffix in (".yaml", ".yml"):
+        ctype = "application/yaml; charset=utf-8"
+    elif candidate.suffix == ".md":
+        ctype = "text/markdown; charset=utf-8"
+    elif ctype and ctype.startswith("text/"):
+        ctype = f"{ctype}; charset=utf-8"
+    return candidate, (ctype or "application/octet-stream")
+
+
 def dispatch_http_request(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
-    """Pure HTTP router testable without opening a socket."""
+    """Pure HTTP JSON router testable without opening a socket."""
     clean_path = urlparse(path).path.rstrip("/") or "/"
     method_up = method.upper()
 
@@ -88,6 +131,9 @@ def dispatch_http_request(method: str, path: str, body: dict[str, Any] | None = 
 
 
 class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
+    static_root: Path | None = None
+    serve_static: bool = True
+
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(status)
@@ -99,6 +145,15 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_file(self, path: Path, content_type: str) -> None:
+        raw = path.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -107,11 +162,34 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
-        status, payload = dispatch_http_request("GET", self.path)
-        self._send_json(status, payload)
+        clean = urlparse(self.path).path
+        if clean == "/health" or clean.startswith("/v1/"):
+            status, payload = dispatch_http_request("GET", self.path)
+            self._send_json(status, payload)
+            return
+
+        if clean == "/docs":
+            self.send_response(HTTPStatus.MOVED_PERMANENTLY)
+            self.send_header("Location", "/docs/")
+            self.end_headers()
+            return
+
+        if self.serve_static:
+            resolved = resolve_static_asset(self.path, root_dir=self.static_root)
+            if resolved is not None:
+                self._send_file(*resolved)
+                return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "NotFound", "message": f"Resource not found: {clean}"})
 
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > MAX_POST_BYTES:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": "PayloadTooLarge", "message": f"Request exceeds {MAX_POST_BYTES // 1024} KiB limit."},
+            )
+            return
         raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
             body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
@@ -127,5 +205,15 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
         return
 
 
-def create_http_server(host: str = "127.0.0.1", port: int = 8787) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), _GpudynoHTTPHandler)
+def create_http_server(
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    static_root: Path | None = None,
+    serve_static: bool = True,
+) -> ThreadingHTTPServer:
+    class _BoundHandler(_GpudynoHTTPHandler):
+        pass
+
+    _BoundHandler.static_root = static_root
+    _BoundHandler.serve_static = serve_static
+    return ThreadingHTTPServer((host, port), _BoundHandler)

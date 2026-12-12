@@ -274,6 +274,27 @@ def test_http_api_router_and_live_server():
             assert resp.status == 200
             body = json.loads(resp.read().decode())
             assert body["recommended"]
+
+        # Verify zero-install Web Playground and Scalar Docs static routes
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            assert resp.status == 200
+            html = resp.read().decode()
+            assert "gpudyno" in html and "tab-dryrun" in html
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/docs/", timeout=5) as resp:
+            assert resp.status == 200
+            assert "Scalar" in resp.read().decode()
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/docs/openapi.yaml", timeout=5) as resp:
+            assert resp.status == 200
+            assert "openapi: 3.1.0" in resp.read().decode()
+
+        # Path traversal must be rejected cleanly (404)
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/docs/../pyproject.toml", timeout=5)
+            assert False, "Expected 404 on path traversal"
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
     finally:
         srv.shutdown()
         srv.server_close()

@@ -972,10 +972,15 @@ def cmd_mcp(
 def cmd_api(
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8787, "--port"),
+    no_web: bool = typer.Option(False, "--no-web", help="Disable static Web Playground & Scalar Docs serving"),
 ) -> None:
-    """Start the local gpudyno HTTP REST API server (used by Scalar Docs interactive playground)."""
-    srv = create_http_server(host=host, port=port)
-    console.print(f"[bold]gpudyno API[/bold] listening on http://{host}:{port}  [dim](CORS enabled for Scalar Docs)[/dim]")
+    """Start the local gpudyno HTTP REST API, Web Playground (/), and Scalar Docs (/docs/)."""
+    srv = create_http_server(host=host, port=port, serve_static=not no_web)
+    console.print(f"[bold]gpudyno server[/bold] listening on http://{host}:{port}")
+    if not no_web:
+        console.print(f"  playground   http://{host}:{port}/")
+        console.print(f"  scalar_docs  http://{host}:{port}/docs/")
+    console.print(f"  api_health   http://{host}:{port}/health  [dim](CORS enabled)[/dim]")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
