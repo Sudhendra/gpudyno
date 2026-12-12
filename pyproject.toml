@@ -1,9 +1,43 @@
 [project]
 name = "gpudyno"
 version = "0.2.0"
-description = "NVIDIA H200 SXM performance oracle, zero-GPU CPU dry-run/CI gate, MCP agent server, and bare-metal hardware certifier"
+description = "Zero-GPU NVIDIA H200 SXM performance oracle, AI-agent Speed-of-Light pruner, CI PR gate, MCP server, and bare-metal cloud GPU hardware certifier"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [
+    { name = "Sudhendra Kambhamettu", email = "sudhendrakambhamettu@gmail.com" },
+]
+keywords = [
+    "gpu",
+    "nvidia",
+    "h200",
+    "cuda",
+    "triton",
+    "pytorch",
+    "simulator",
+    "performance",
+    "roofline",
+    "mcp",
+    "mlops",
+    "benchmarking",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: System :: Hardware",
+]
 dependencies = [
     "typer>=0.12",
     "rich>=13.7",
@@ -11,6 +45,13 @@ dependencies = [
 
 [project.optional-dependencies]
 trace = ["torch>=2.4"]
+dev = ["pytest>=8", "build>=1.2", "twine>=5.0"]
+
+[project.urls]
+Homepage = "https://github.com/Sudhendra/gpudyno"
+Repository = "https://github.com/Sudhendra/gpudyno"
+Documentation = "https://github.com/Sudhendra/gpudyno/tree/main/docs"
+Issues = "https://github.com/Sudhendra/gpudyno/issues"
 
 [project.scripts]
 gpudyno = "gpudyno.cli:app"
@@ -19,11 +60,23 @@ gpudyno = "gpudyno.cli:app"
 dev = ["pytest>=8"]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gpudyno"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/gpudyno",
+    "tests",
+    "examples",
+    "docs",
+    "web",
+    "LICENSE",
+    "README.md",
+    "pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
