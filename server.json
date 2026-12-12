@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
   "name": "io.github.Sudhendra/gpudyno",
-  "description": "Predict NVIDIA H200 latency, VRAM, OOM risk, and Speed-of-Light headroom on your CPU, rank CUDA/Triton kernels, and certify cloud GPUs.",
+  "description": "Predict NVIDIA H200 latency, VRAM, OOM risk, and SOL headroom on your CPU before renting a GPU.",
   "repository": {
     "url": "https://github.com/Sudhendra/gpudyno",
     "source": "github"
