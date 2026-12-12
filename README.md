@@ -115,6 +115,8 @@ gpudyno mcp --print-config
 
 Exposed read-only tools: `dryrun_script`, `sol_headroom`, `diff_variants`, `predict_op`, `analyze_kernel`, `rank_kernels`, `size_workload`, and `certify_receipt`.
 
+Browse the MCP server tools and quality score on [Glama](https://glama.ai/mcp/servers/Sudhendra/gpudyno) or test it in the [Glama MCP Inspector](https://glama.ai/mcp/inspector).
+
 ---
 
 ## GitHub Actions PR Gate
