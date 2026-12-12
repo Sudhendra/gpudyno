@@ -42,6 +42,10 @@ gpudyno certify data/real_h200_runpod.json
 Requires Python 3.11+ (no CUDA toolkit or GPU needed locally):
 
 ```bash
+# Instant zero-clone execution via uvx (once published to PyPI)
+uvx gpudyno dryrun model.py
+
+# Or install from source with CPU-only PyTorch for FakeTensor tracing
 pip install --index-url https://download.pytorch.org/whl/cpu torch
 git clone https://github.com/Sudhendra/gpudyno.git
 cd gpudyno
@@ -76,9 +80,9 @@ gpudyno mcp --print-config
 Drop `.github/workflows/gpudyno-pr-gate.yml` into your repo to block VRAM/OOM, fusion, and latency regressions on CPU-only `ubuntu-latest` runners:
 
 ```yaml
-- uses: ./.github/actions/gpudyno-gate
+- uses: Sudhendra/gpudyno@v0.2.0
   with:
-    target-file: examples/sample_transformer_block.py
+    target-file: models/transformer_block.py
     dtype: bf16
     max-latency-regression: "6.0"
     fail-on-oom: "true"
@@ -87,18 +91,20 @@ Drop `.github/workflows/gpudyno-pr-gate.yml` into your repo to block VRAM/OOM, f
 
 ---
 
-## Documentation (Scalar Docs)
+## Web Playground & Scalar Docs
 
-Full guides and an interactive OpenAPI 3.1 API Reference live in [`docs/`](docs/):
+Launch the zero-install browser playground, Scalar Docs, and OpenAPI 3.1 REST API in one command:
 
 ```bash
-# Terminal 1: Start local REST API (enables live "Test Request" inside Scalar Docs)
 gpudyno api --host 127.0.0.1 --port 8787
+# Playground:  http://127.0.0.1:8787/
+# Scalar Docs: http://127.0.0.1:8787/docs/
+```
 
-# Terminal 2: Preview Scalar Docs
+Or preview the guides with Scalar CLI directly:
+
+```bash
 cd docs && npx @scalar/cli project preview
-# Or using Python's built-in server:
-cd docs && python3 -m http.server 8080
 ```
 
 ---
@@ -108,3 +114,9 @@ cd docs && python3 -m http.server 8080
 ```bash
 pytest -v
 ```
+
+---
+
+## License
+
+The `gpudyno` client, CLI, `FakeTensor` tracer, MCP server, GitHub Action, and hardware certifier probe are licensed under **Apache-2.0** (see [`LICENSE`](LICENSE)). Continuously updated multi-GPU calibration packs and hosted team/fleet services are offered separately.

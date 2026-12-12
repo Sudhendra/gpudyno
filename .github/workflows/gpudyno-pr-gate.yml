@@ -22,9 +22,10 @@ jobs:
           fetch-depth: 0
 
       - name: Run gpudyno PR Gate
-        uses: ./.github/actions/gpudyno-gate
+        uses: ./
         with:
           target-file: examples/sample_transformer_block.py
+          gpudyno-install-spec: "."
           dtype: bf16
           max-latency-regression: "6.0"
           fail-on-oom: "true"

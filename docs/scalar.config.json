@@ -49,6 +49,11 @@
           "name": "Architecture & Accuracy",
           "type": "page",
           "path": "guides/architecture-and-accuracy.md"
+        },
+        {
+          "name": "Web Playground & Deploy",
+          "type": "page",
+          "path": "guides/playground-and-deploy.md"
         }
       ]
     }

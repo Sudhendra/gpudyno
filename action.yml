@@ -1,0 +1,245 @@
+name: "gpudyno Pre-Flight GPU Gate"
+description: "Zero-GPU H200 SXM latency, VRAM/OOM, SOL headroom, and fusion regression gate for Pull Requests."
+author: "Sudhendra Kambhamettu"
+branding:
+  icon: "cpu"
+  color: "blue"
+
+inputs:
+  target-file:
+    description: "Path to the PyTorch/Triton/CUDA file modified by this PR (auto-compared against PR base SHA)."
+    required: false
+    default: ""
+  baseline-file:
+    description: "Explicit baseline file path (overrides git base lookup when provided)."
+    required: false
+    default: ""
+  candidate-file:
+    description: "Explicit candidate file path (defaults to target-file)."
+    required: false
+    default: ""
+  dtype:
+    description: "Default tensor dtype (bf16, fp16, fp8, fp32)."
+    required: false
+    default: "bf16"
+  backward:
+    description: "Trace backward pass + AdamW optimizer memory."
+    required: false
+    default: "false"
+  batch:
+    description: "Optional batch size override."
+    required: false
+    default: ""
+  seq:
+    description: "Optional sequence length override."
+    required: false
+    default: ""
+  entry:
+    description: "Optional Python function entry point to trace."
+    required: false
+    default: ""
+  max-latency-regression:
+    description: "Fail PR if predicted H200 latency regresses by more than this percent (default: 6.0)."
+    required: false
+    default: "6.0"
+  max-vram-gb:
+    description: "Optional hard peak VRAM ceiling in GB (e.g., 132.0)."
+    required: false
+    default: ""
+  max-vram-delta-gb:
+    description: "Optional max VRAM growth in GB."
+    required: false
+    default: ""
+  fail-on-oom:
+    description: "Fail PR if candidate exceeds H200 141 GB safe VRAM limit."
+    required: false
+    default: "true"
+  fail-on-new-fusion-chains:
+    description: "Fail PR if candidate introduces new unfused elementwise chains."
+    required: false
+    default: "false"
+  fleet-gpus:
+    description: "Fleet GPU count for monthly cost delta estimate."
+    required: false
+    default: "8"
+  hourly-rate:
+    description: "Hourly H200 rate in USD for cost delta estimate."
+    required: false
+    default: "4.54"
+  install-torch:
+    description: "Install CPU-only PyTorch wheel for FakeTensor tracing."
+    required: false
+    default: "true"
+  gpudyno-install-spec:
+    description: "PyPI package spec or local path to install gpudyno from (default: gpudyno)."
+    required: false
+    default: "gpudyno"
+  post-comment:
+    description: "Post or update a sticky PR comment with the diff summary."
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token for posting sticky PR comments."
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  verdict:
+    description: "gpudyno diff verdict (PREFER ..., ABSTAIN, OOM_REGRESSION, CRASH_DETECTED)."
+    value: ${{ steps.run-diff.outputs.verdict }}
+  delta-pct:
+    description: "Signed predicted latency delta percent."
+    value: ${{ steps.run-diff.outputs.delta_pct }}
+  vram-delta-gb:
+    description: "Signed peak VRAM delta in GB."
+    value: ${{ steps.run-diff.outputs.vram_delta_gb }}
+  gate-passed:
+    description: "true if all CI gate rules passed, false otherwise."
+    value: ${{ steps.run-diff.outputs.gate_passed }}
+  comment-file:
+    description: "Path to the rendered Markdown PR comment file."
+    value: ${{ steps.run-diff.outputs.comment_file }}
+  json-file:
+    description: "Path to the structured JSON diff output."
+    value: ${{ steps.run-diff.outputs.json_file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install gpudyno (CPU-only, zero GPU required)
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        if [ "${{ inputs.install-torch }}" = "true" ]; then
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+        fi
+        python -m pip install "${{ inputs.gpudyno-install-spec }}"
+
+    - name: Resolve baseline and candidate files
+      id: resolve-files
+      shell: bash
+      run: |
+        BASE_FILE="${{ inputs.baseline-file }}"
+        CAND_FILE="${{ inputs.candidate-file }}"
+        TARGET_FILE="${{ inputs.target-file }}"
+
+        if [ -z "$CAND_FILE" ]; then
+          CAND_FILE="$TARGET_FILE"
+        fi
+        if [ -z "$CAND_FILE" ] || [ ! -f "$CAND_FILE" ]; then
+          echo "::error::Candidate file not found: '$CAND_FILE'"
+          exit 1
+        fi
+
+        if [ -z "$BASE_FILE" ]; then
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$BASE_SHA" ]; then
+            BASE_SHA="HEAD~1"
+          fi
+          git fetch origin "$BASE_SHA" --depth=1 || true
+          TMP_BASE="${RUNNER_TEMP}/gpudyno_base_$(basename "$CAND_FILE")"
+          if git show "${BASE_SHA}:${CAND_FILE}" > "$TMP_BASE" 2>/dev/null; then
+            BASE_FILE="$TMP_BASE"
+          else
+            echo "::notice::File '${CAND_FILE}' did not exist in base '${BASE_SHA}'; comparing against itself for OOM/crash check."
+            BASE_FILE="$CAND_FILE"
+          fi
+        fi
+
+        echo "base_file=${BASE_FILE}" >> "$GITHUB_OUTPUT"
+        echo "cand_file=${CAND_FILE}" >> "$GITHUB_OUTPUT"
+
+    - name: Run gpudyno diff gate
+      id: run-diff
+      shell: bash
+      run: |
+        COMMENT_FILE="${RUNNER_TEMP}/gpudyno_pr_comment.md"
+        JSON_FILE="${RUNNER_TEMP}/gpudyno_diff.json"
+
+        ARGS=(
+          diff
+          "${{ steps.resolve-files.outputs.base_file }}"
+          "${{ steps.resolve-files.outputs.cand_file }}"
+          --dtype "${{ inputs.dtype }}"
+          --fleet-gpus "${{ inputs.fleet-gpus }}"
+          --rate "${{ inputs.hourly-rate }}"
+          --comment-out "$COMMENT_FILE"
+          --json
+        )
+
+        if [ "${{ inputs.backward }}" = "true" ]; then ARGS+=(--backward); fi
+        if [ -n "${{ inputs.batch }}" ]; then ARGS+=(--batch "${{ inputs.batch }}"); fi
+        if [ -n "${{ inputs.seq }}" ]; then ARGS+=(--seq "${{ inputs.seq }}"); fi
+        if [ -n "${{ inputs.entry }}" ]; then ARGS+=(--entry "${{ inputs.entry }}"); fi
+        if [ -n "${{ inputs.max-latency-regression }}" ]; then ARGS+=(--max-latency-regression "${{ inputs.max-latency-regression }}"); fi
+        if [ -n "${{ inputs.max-vram-gb }}" ]; then ARGS+=(--max-vram-gb "${{ inputs.max-vram-gb }}"); fi
+        if [ -n "${{ inputs.max-vram-delta-gb }}" ]; then ARGS+=(--max-vram-delta-gb "${{ inputs.max-vram-delta-gb }}"); fi
+        if [ "${{ inputs.fail-on-oom }}" = "true" ]; then ARGS+=(--fail-on-oom); fi
+        if [ "${{ inputs.fail-on-new-fusion-chains }}" = "true" ]; then ARGS+=(--fail-on-new-fusion-chains); fi
+
+        set +e
+        gpudyno "${ARGS[@]}" > "$JSON_FILE"
+        EXIT_CODE=$?
+        set -e
+
+        python - << 'PY' "$JSON_FILE" "$GITHUB_OUTPUT"
+        import json, sys
+        data = json.load(open(sys.argv[1]))
+        with open(sys.argv[2], "a") as out:
+            out.write(f"verdict={data.get('verdict', 'UNKNOWN')}\n")
+            out.write(f"delta_pct={data.get('delta_pct', 0.0)}\n")
+            out.write(f"vram_delta_gb={data.get('vram_delta_gb', 0.0)}\n")
+            out.write(f"gate_passed={'true' if data.get('gate', {}).get('passed', False) else 'false'}\n")
+        PY
+
+        echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+        echo "comment_file=${COMMENT_FILE}" >> "$GITHUB_OUTPUT"
+        echo "json_file=${JSON_FILE}" >> "$GITHUB_OUTPUT"
+
+    - name: Post or update sticky PR comment
+      if: inputs.post-comment == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- gpudyno-pr-gate -->';
+          const body = fs.readFileSync('${{ steps.run-diff.outputs.comment_file }}', 'utf8');
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number,
+          });
+          const existing = comments.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body,
+            });
+          }
+
+    - name: Enforce gate exit code
+      shell: bash
+      run: |
+        CODE="${{ steps.run-diff.outputs.exit_code }}"
+        if [ "$CODE" -ne 0 ]; then
+          echo "::error::gpudyno pre-flight gate failed (exit code $CODE). Inspect PR comment or JSON output."
+          exit "$CODE"
+        fi

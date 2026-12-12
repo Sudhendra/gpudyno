@@ -63,9 +63,11 @@ def test_openapi_paths_match_live_api_server():
 
 def test_github_actions_files_exist_and_parse():
     files = [
+        Path("action.yml"),
         Path(".github/actions/gpudyno-gate/action.yml"),
         Path(".github/workflows/gpudyno-pr-gate.yml"),
         Path(".github/workflows/ci.yml"),
+        Path(".github/workflows/release.yml"),
     ]
     for fp in files:
         assert fp.exists(), f"Missing CI file: {fp}"
@@ -81,3 +83,6 @@ def test_github_actions_files_exist_and_parse():
     gate_txt = files[0].read_text(encoding="utf-8")
     assert "<!-- gpudyno-pr-gate -->" in gate_txt
     assert "--comment-out" in gate_txt
+
+    for web_file in (Path("web/index.html"), Path("web/app.js")):
+        assert "\u2014" not in web_file.read_text(encoding="utf-8"), f"Em dash found in {web_file}"
