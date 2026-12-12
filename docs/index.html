@@ -4,185 +4,27 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>gpudyno Documentation (Scalar Docs)</title>
-    <style>
-      :root {
-        --bg: #0b0d12;
-        --surface: #121620;
-        --border: #232a3a;
-        --text: #e6ebf5;
-        --muted: #93a0b8;
-        --accent: #3b82f6;
-        --code-bg: #161b26;
-      }
-      * { box-sizing: border-box; }
-      html, body {
-        margin: 0;
-        padding: 0;
-        background: var(--bg);
-        color: var(--text);
-        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-        height: 100%;
-      }
-      header.topbar {
-        position: sticky;
-        top: 0;
-        z-index: 100;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 0 20px;
-        height: 52px;
-        background: var(--surface);
-        border-bottom: 1px solid var(--border);
-      }
-      .brand {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        font-weight: 700;
-        font-size: 15px;
-        letter-spacing: -0.01em;
-      }
-      .badge {
-        font-size: 11px;
-        font-weight: 600;
-        padding: 2px 7px;
-        border-radius: 999px;
-        background: rgba(59, 130, 246, 0.16);
-        color: #93c5fd;
-        border: 1px solid rgba(59, 130, 246, 0.35);
-      }
-      nav.tabs {
-        display: flex;
-        gap: 6px;
-      }
-      nav.tabs button {
-        background: transparent;
-        color: var(--muted);
-        border: 1px solid transparent;
-        border-radius: 6px;
-        padding: 6px 12px;
-        font-size: 13px;
-        font-weight: 500;
-        cursor: pointer;
-      }
-      nav.tabs button:hover { color: var(--text); background: rgba(255,255,255,0.04); }
-      nav.tabs button.active {
-        color: #fff;
-        background: rgba(59, 130, 246, 0.18);
-        border-color: rgba(59, 130, 246, 0.45);
-      }
-      #guides-view {
-        display: grid;
-        grid-template-columns: 260px 1fr;
-        min-height: calc(100vh - 52px);
-      }
-      aside.sidebar {
-        border-right: 1px solid var(--border);
-        background: var(--surface);
-        padding: 18px 12px;
-      }
-      aside.sidebar .section-label {
-        font-size: 11px;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        color: var(--muted);
-        padding: 6px 10px;
-        margin-bottom: 4px;
-      }
-      aside.sidebar a {
-        display: block;
-        padding: 8px 10px;
-        border-radius: 6px;
-        color: var(--muted);
-        text-decoration: none;
-        font-size: 13.5px;
-        margin-bottom: 2px;
-      }
-      aside.sidebar a:hover { color: var(--text); background: rgba(255,255,255,0.04); }
-      aside.sidebar a.active {
-        color: #fff;
-        background: rgba(59, 130, 246, 0.16);
-        font-weight: 600;
-      }
-      main.guide-content {
-        max-width: 880px;
-        width: 100%;
-        margin: 0 auto;
-        padding: 36px 40px 80px;
-        line-height: 1.65;
-        font-size: 15px;
-      }
-      main.guide-content h1 { font-size: 28px; margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
-      main.guide-content h2 { font-size: 20px; margin-top: 32px; color: #f1f5f9; }
-      main.guide-content h3 { font-size: 16px; margin-top: 24px; color: #cbd5e1; }
-      main.guide-content a { color: #60a5fa; }
-      main.guide-content code {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 13px;
-        background: var(--code-bg);
-        padding: 2px 5px;
-        border-radius: 4px;
-        border: 1px solid var(--border);
-      }
-      main.guide-content pre {
-        background: var(--code-bg);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 14px 16px;
-        overflow-x: auto;
-      }
-      main.guide-content pre code {
-        background: transparent;
-        border: none;
-        padding: 0;
-        font-size: 13px;
-      }
-      main.guide-content table {
-        width: 100%;
-        border-collapse: collapse;
-        margin: 18px 0;
-        font-size: 13.5px;
-      }
-      main.guide-content th, main.guide-content td {
-        border: 1px solid var(--border);
-        padding: 8px 12px;
-        text-align: left;
-      }
-      main.guide-content th { background: var(--surface); color: #cbd5e1; }
-      main.guide-content blockquote {
-        margin: 16px 0;
-        padding: 10px 16px;
-        border-left: 3px solid var(--accent);
-        background: rgba(59, 130, 246, 0.08);
-        border-radius: 0 6px 6px 0;
-        color: #cbd5e1;
-      }
-      #scalar-view { display: none; min-height: calc(100vh - 52px); }
-      .hidden { display: none !important; }
-      @media (max-width: 820px) {
-        #guides-view { grid-template-columns: 1fr; }
-        aside.sidebar { border-right: none; border-bottom: 1px solid var(--border); }
-        main.guide-content { padding: 24px 18px; }
-      }
-    </style>
+    <meta name="color-scheme" content="light dark">
+    <link rel="stylesheet" href="scalar-theme.css">
   </head>
-  <body>
+  <body class="gpudyno">
     <header class="topbar">
-      <div class="brand">
-        <span>gpudyno</span>
-        <span class="badge">v0.2.0</span>
-        <span style="color: var(--muted); font-weight: 400; font-size: 13px;">Scalar Docs</span>
-      </div>
-      <nav class="tabs">
+      <a class="brand" href="/"><svg width="32" height="26" viewBox="0 0 32 26" aria-hidden="true"><path fill="currentColor" d="M0 23 9 3h6L6 23zm9 0L18 3h6l-9 20zm9 0L27 3h5l-9 20z"/></svg>gpudyno</a>
+      <nav aria-label="Documentation">
         <button id="tab-guides" class="active" onclick="showTab('guides')">Guides</button>
-        <button id="tab-api" onclick="showTab('api')">Interactive API Reference</button>
+        <button id="tab-api" onclick="showTab('api')">API Reference</button>
       </nav>
+      <a href="/">← Playground</a>
+      <div class="switch" role="group" aria-label="Theme">
+        <button title="System" aria-label="System" data-theme="system"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="11" rx="1"/><path d="M10 14v3m-4 0h8"/></svg></button>
+        <button title="Light" aria-label="Light" data-theme="light"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="4"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M4 4l1 1m10 10 1 1M4 16l1-1M15 5l1-1"/></svg></button>
+        <button title="Dark" aria-label="Dark" data-theme="dark"><svg viewBox="0 0 20 20"><path d="M17 12A7.5 7.5 0 0 1 8 3a7.6 7.6 0 1 0 9 9Z"/></svg></button>
+      </div>
     </header>
 
     <div id="guides-view">
       <aside class="sidebar">
-        <div class="section-label">Documentation</div>
+        <div class="section-label">Scalar Docs · v0.2.0</div>
         <div id="sidebar-links"></div>
       </aside>
       <main id="guide-body" class="guide-content">Loading documentation...</main>
@@ -206,11 +48,47 @@
         { slug: "playground-and-deploy", title: "Web Playground & Deploy", path: "./guides/playground-and-deploy.md" }
       ];
 
-      let scalarMounted = false;
+      let reference;
+      const system = matchMedia("(prefers-color-scheme: dark)");
+      let choice = "system";
+      try { choice = localStorage.getItem("gpudyno-theme") || choice; } catch {}
+      const mode = () => choice === "system" ? (system.matches ? "dark" : "light") : choice;
+      function applyTheme() {
+        document.documentElement.style.colorScheme = mode();
+        document.body.style.colorScheme = mode();
+        for (const button of document.querySelectorAll(".topbar [data-theme]")) {
+          button.setAttribute("aria-pressed", button.dataset.theme === choice);
+        }
+        reference?.updateConfiguration(apiConfig());
+        document.body.classList.toggle("dark-mode", mode() === "dark");
+        document.body.classList.toggle("light-mode", mode() === "light");
+      }
+      for (const button of document.querySelectorAll(".topbar [data-theme]")) {
+        button.onclick = () => {
+          choice = button.dataset.theme;
+          try { localStorage.setItem("gpudyno-theme", choice); } catch {}
+          applyTheme();
+        };
+      }
+      system.addEventListener("change", applyTheme);
+      applyTheme();
+
+      function apiConfig() {
+        return {
+          url: "./openapi.yaml",
+          layout: "modern",
+          theme: "none",
+          withDefaultFonts: false,
+          hideDarkModeToggle: true,
+          showDeveloperTools: "never",
+          darkMode: mode() === "dark",
+          forceDarkModeState: mode(),
+        };
+      }
 
       function renderSidebar(activeSlug) {
         const container = document.getElementById("sidebar-links");
-        container.innerHTML = "";
+        container.replaceChildren();
         GUIDES.forEach((g) => {
           const a = document.createElement("a");
           a.href = "#" + g.slug;
@@ -234,7 +112,8 @@
           if (!res.ok) throw new Error("HTTP " + res.status);
           const md = await res.text();
           const fixedMd = md.replace(/\]\(\/([^/)]+\.(?:svg|png|jpg|webp))\)/g, "](./assets/$1)");
-          body.innerHTML = window.marked ? marked.parse(fixedMd) : "<pre>" + fixedMd + "</pre>";
+          if (window.marked) body.innerHTML = marked.parse(fixedMd);
+          else body.textContent = fixedMd;
         } catch (err) {
           body.innerHTML =
             "<h1>Local Preview Notice</h1>" +
@@ -252,15 +131,10 @@
         if (tab === "api") {
           guidesEl.style.display = "none";
           scalarEl.style.display = "block";
-          if (!scalarMounted && window.Scalar) {
-            Scalar.createApiReference("#scalar-app", {
-              url: "./openapi.yaml",
-              layout: "modern",
-              theme: "default",
-              darkMode: true,
-              hideDownloadButton: false,
-            });
-            scalarMounted = true;
+          if (!reference && window.Scalar) {
+            reference = Scalar.createApiReference("#scalar-app", apiConfig());
+          } else if (!window.Scalar) {
+            scalarEl.textContent = "Scalar could not load. Check your connection and reload.";
           }
         } else {
           scalarEl.style.display = "none";

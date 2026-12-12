@@ -1,0 +1,132 @@
+/* Both the hosted Scalar shell and the embedded reference provide mode classes. */
+:root, .light-mode, .dark-mode {
+  --gd-paper: light-dark(#fafaf9, #0d0d0e);
+  --gd-ink: light-dark(#171717, #ededec);
+  --gd-muted: light-dark(#68686d, #8e8e93);
+  --gd-line: light-dark(#e4e4e2, #232326);
+  --gd-steel: light-dark(#2b6ea6, #5ca8d8);
+  --gd-soft: light-dark(#f2f2f0, #151517);
+  --gd-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --gd-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+:root { color-scheme: light dark; }
+.light-mode { color-scheme: light; }
+.dark-mode { color-scheme: dark; }
+
+/* Override Scalar's runtime theme, including its sidebar and code panels. */
+:root, .light-mode, .dark-mode, .scalar-app, .scalar-api-reference, .t-doc__sidebar {
+  --scalar-background-1: var(--gd-paper) !important;
+  --scalar-background-2: var(--gd-soft) !important;
+  --scalar-background-3: var(--gd-line) !important;
+  --scalar-color-1: var(--gd-ink) !important;
+  --scalar-color-2: var(--gd-muted) !important;
+  --scalar-color-3: var(--gd-muted) !important;
+  --scalar-color-accent: var(--gd-steel) !important;
+  --scalar-border-color: var(--gd-line) !important;
+  --scalar-font: var(--gd-font) !important;
+  --scalar-font-code: var(--gd-mono) !important;
+  --scalar-sidebar-background-1: var(--gd-paper) !important;
+  --scalar-sidebar-color-1: var(--gd-ink) !important;
+  --scalar-sidebar-color-2: var(--gd-muted) !important;
+  --scalar-sidebar-color-active: var(--gd-steel) !important;
+  --scalar-sidebar-item-active-background: var(--gd-soft) !important;
+  --scalar-sidebar-border-color: var(--gd-line) !important;
+}
+
+body.gpudyno {
+  margin: 0;
+  background: var(--gd-paper);
+  color: var(--gd-ink);
+  font: 15px/1.65 var(--gd-font);
+  -webkit-font-smoothing: antialiased;
+  --scalar-custom-header-height: 66px;
+}
+.gpudyno :is(.topbar, #guides-view) * { box-sizing: border-box; }
+.gpudyno :focus-visible { outline: 2px solid var(--gd-steel); outline-offset: 2px; }
+.gpudyno .topbar, .topbar .brand, .topbar nav, .topbar .switch {
+  display: flex;
+  align-items: center;
+}
+.gpudyno .topbar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  height: var(--scalar-custom-header-height);
+  padding: 0 3%;
+  gap: 24px;
+  background: var(--gd-paper);
+  border-bottom: 1px solid var(--gd-line);
+  font: 12px/1.55 var(--gd-mono);
+  color: var(--gd-muted);
+}
+.topbar a, #sidebar-links a { color: inherit; text-decoration: none; }
+.topbar .brand { gap: 10px; color: var(--gd-ink); font: 700 24px var(--gd-mono); letter-spacing: -1.6px; }
+.topbar nav { height: 100%; gap: 22px; margin-right: auto; }
+.topbar button { cursor: pointer; color: inherit; background: transparent; border: 0; font: inherit; }
+.topbar nav button { height: 100%; padding: 0; border-bottom: 2px solid transparent; }
+.topbar nav button.active { color: var(--gd-ink); border-color: currentColor; }
+.topbar .switch { border: 1px solid var(--gd-line); border-radius: 5px; padding: 2px; }
+.switch button { padding: 4px 7px; border-radius: 3px; }
+.switch svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+.switch [aria-pressed=true] { background: var(--gd-line); color: var(--gd-ink); }
+.topbar a:hover, .topbar button:hover, #sidebar-links a:hover { color: var(--gd-steel); }
+#guides-view { display: grid; grid-template-columns: 280px minmax(0,1fr); min-height: calc(100vh - var(--scalar-custom-header-height)); }
+#guides-view aside { padding: 36px 20px; border-right: 1px solid var(--gd-line); color: var(--gd-muted); }
+.section-label, #guide-body th { font: 11px/1.5 var(--gd-mono); text-transform: uppercase; letter-spacing: .08em; }
+.section-label { padding: 0 12px 14px; }
+#sidebar-links a { display: block; padding: 8px 12px; border-radius: 4px; font-size: 14px; }
+#sidebar-links .active { color: var(--gd-steel); background: var(--gd-soft); font-weight: 550; }
+#guide-body { width: 100%; max-width: 860px; margin: 0 auto; padding: 36px 40px 80px; overflow-wrap: anywhere; }
+#guide-body h1 { font-size: clamp(30px,3vw,42px); line-height: 1.12; letter-spacing: -.055em; margin: 0 0 22px; }
+#guide-body h2 { margin-top: 32px; letter-spacing: -.035em; }
+#guide-body a { color: var(--gd-steel); }
+#guide-body img { max-width: 100%; }
+#guide-body code, #guide-body pre { font: 13px/1.6 var(--gd-mono); background: var(--gd-soft); border-radius: 4px; padding: 2px 4px; }
+#guide-body pre { padding: 16px; overflow: auto; border: 1px solid var(--gd-line); }
+#guide-body pre code { padding: 0; }
+#guide-body hr { border: 0; border-top: 1px solid var(--gd-line); margin: 32px 0; }
+#guide-body table { display: block; overflow: auto; border-collapse: collapse; font-size: 14px; overflow-wrap: normal; }
+#guide-body :is(th, td) { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--gd-line); }
+#guide-body th { color: var(--gd-muted); background: var(--gd-soft); }
+#guide-body blockquote { margin: 18px 0; padding-left: 16px; border-left: 2px solid var(--gd-steel); }
+#scalar-view { display: none; }
+@media(max-width: 760px) {
+  body.gpudyno { --scalar-custom-header-height: 94px; }
+  .gpudyno .topbar { flex-wrap: wrap; justify-content: space-between; padding: 10px 4% 0; gap: 4px; }
+  .topbar .brand { font-size: 20px; gap: 5px; }
+  .topbar nav { order: 1; width: 100%; height: 38px; }
+  .switch button { padding-inline: 5px; }
+  #guides-view { grid-template-columns: minmax(0,1fr); }
+  #guides-view aside { padding: 18px 4%; border: 0; border-bottom: 1px solid var(--gd-line); }
+  #sidebar-links { display: grid; grid-template-columns: 1fr 1fr; }
+  #sidebar-links a { padding: 6px; font-size: 13px; line-height: 1.4; }
+  .section-label { padding: 0 6px 8px; }
+  #guide-body { padding: 24px 5%; }
+  #guide-body ol, #guide-body ul { padding-left: 22px; }
+}
+
+/* Keep the embedded reference in sync with the topbar after mounting. */
+.gpudyno :is(.scalar-app, .light-mode, .dark-mode) { color-scheme: inherit !important; }
+
+/* Scalar project preview generates its own navigation. */
+body:not(.gpudyno) .t-doc__header {
+  font: 12px var(--gd-mono);
+  border-bottom: 1px solid var(--gd-line);
+}
+body:not(.gpudyno) .t-doc__header::before {
+  content: "gpudyno";
+  flex: none;
+  color: var(--gd-ink);
+  font: 700 22px var(--gd-mono);
+  letter-spacing: -1.5px;
+  margin: 0 18px 0 10px;
+  padding-left: 40px;
+  --slash: linear-gradient(114deg,transparent 37%,currentColor 38% 62%,transparent 63%);
+  background: var(--slash) 0 center, var(--slash) 9px center, var(--slash) 18px center;
+  background-size: 15px 20px;
+  background-repeat: no-repeat;
+}
+@media (max-width: 760px) {
+  /* The mobile drawer repeats the desktop navigation below the brand. */
+  body:not(.gpudyno) header.t-doc__header::before { content: none; }
+}
