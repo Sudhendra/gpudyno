@@ -6,12 +6,18 @@
     "url": "https://github.com/Sudhendra/gpudyno",
     "source": "github"
   },
-  "version": "0.2.1",
+  "version": "0.2.2",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://gpudyno.dev/mcp"
+    }
+  ],
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "gpudyno",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "transport": {
         "type": "stdio"
       },

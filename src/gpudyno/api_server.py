@@ -21,6 +21,9 @@ from . import __version__
 from .advisor import MODEL_CATALOG
 from .hardware import DEFAULT_HOURLY_RATES, SPECS
 from .mcp_server import (
+    DEFAULT_PROTOCOL_VERSION,
+    JSONRPC_PARSE_ERROR,
+    GpudynoMCPServer,
     _tool_analyze_kernel,
     _tool_certify_receipt,
     _tool_diff_variants,
@@ -86,6 +89,31 @@ def resolve_static_asset(url_path: str, root_dir: Path | None = None) -> tuple[P
     return candidate, (ctype or "application/octet-stream")
 
 
+def dispatch_mcp_http(body: Any) -> tuple[int, dict[str, Any] | list[dict[str, Any]] | None, str]:
+    """Stateless MCP Streamable HTTP dispatcher supporting single and batch JSON-RPC 2.0 payloads."""
+    server = GpudynoMCPServer(remote=True)
+    if isinstance(body, list):
+        if not body:
+            return (
+                HTTPStatus.BAD_REQUEST,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Empty JSON-RPC batch."}},
+                server.protocol_version,
+            )
+        responses = []
+        for item in body:
+            resp = server.handle_message(item)
+            if resp is not None:
+                responses.append(resp)
+        if not responses:
+            return HTTPStatus.ACCEPTED, None, server.protocol_version
+        return HTTPStatus.OK, responses, server.protocol_version
+
+    resp = server.handle_message(body)
+    if resp is None:
+        return HTTPStatus.ACCEPTED, None, server.protocol_version
+    return HTTPStatus.OK, resp, server.protocol_version
+
+
 def dispatch_http_request(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
     """Pure HTTP JSON router testable without opening a socket."""
     clean_path = urlparse(path).path.rstrip("/") or "/"
@@ -136,16 +164,30 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
     static_root: Path | None = None
     serve_static: bool = True
 
-    def _send_json(self, status: int, payload: dict[str, Any], send_body: bool = True) -> None:
-        raw = json.dumps(payload, indent=2).encode("utf-8")
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        send_body: bool = True,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        raw = json.dumps(payload, indent=2).encode("utf-8") if payload is not None else b""
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        if payload is not None:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Session-Id",
+        )
+        self.send_header("Access-Control-Expose-Headers", "MCP-Protocol-Version, Mcp-Session-Id")
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(hk, hv)
         self.end_headers()
-        if send_body:
+        if send_body and raw:
             self.wfile.write(raw)
 
     def _send_file(self, path: Path, content_type: str, send_body: bool = True) -> None:
@@ -161,12 +203,34 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Session-Id",
+        )
+        self.send_header("Access-Control-Expose-Headers", "MCP-Protocol-Version, Mcp-Session-Id")
         self.end_headers()
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        clean = urlparse(self.path).path.rstrip("/") or "/"
+        if clean == "/mcp":
+            self._send_json(HTTPStatus.NO_CONTENT, None, extra_headers={"MCP-Protocol-Version": DEFAULT_PROTOCOL_VERSION})
+            return
+        self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "MethodNotAllowed", "message": f"Unsupported DELETE: {clean}"})
 
     def _handle_get(self, send_body: bool = True) -> None:
         clean = urlparse(self.path).path
+        if clean.rstrip("/") == "/mcp":
+            self._send_json(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                {
+                    "error": "MethodNotAllowed",
+                    "message": "gpudyno /mcp is a stateless Streamable HTTP MCP endpoint. Send JSON-RPC 2.0 requests via POST /mcp.",
+                },
+                send_body=send_body,
+                extra_headers={"Allow": "POST, DELETE, OPTIONS", "MCP-Protocol-Version": DEFAULT_PROTOCOL_VERSION},
+            )
+            return
         if clean == "/health" or clean.startswith("/v1/"):
             status, payload = dispatch_http_request("GET", self.path)
             self._send_json(status, payload, send_body=send_body)
@@ -205,6 +269,7 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
         self._handle_get(send_body=False)
 
     def do_POST(self) -> None:  # noqa: N802
+        clean = urlparse(self.path).path.rstrip("/") or "/"
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length > MAX_POST_BYTES:
             self._send_json(
@@ -213,6 +278,21 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
             )
             return
         raw = self.rfile.read(length) if length > 0 else b"{}"
+
+        if clean == "/mcp":
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": JSONRPC_PARSE_ERROR, "message": f"Invalid JSON: {exc}"}},
+                    extra_headers={"MCP-Protocol-Version": DEFAULT_PROTOCOL_VERSION},
+                )
+                return
+            status, payload, proto_ver = dispatch_mcp_http(body)
+            self._send_json(status, payload, extra_headers={"MCP-Protocol-Version": proto_ver})
+            return
+
         try:
             body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
             if not isinstance(body, dict):

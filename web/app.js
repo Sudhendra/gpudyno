@@ -199,7 +199,7 @@ function drawPackage() {
 }
 drawPackage();
 
-const commands = [ $("command").textContent, "claude mcp add gpudyno -- gpudyno mcp", "uses: Sudhendra/gpudyno@v0.2.0" ];
+const commands = [ $("command").textContent, "claude mcp add --transport http gpudyno https://gpudyno.dev/mcp", "uses: Sudhendra/gpudyno@v0.2.0" ];
 const copyLabel = $("copy").querySelector("span");
 
 Array.from($("tabs").children).forEach((tab,i) => {

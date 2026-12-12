@@ -297,6 +297,54 @@ def test_http_api_router_and_live_server():
                 assert int(resp.headers.get("Content-Length", "0")) > 0
                 assert resp.read() == b""
 
+        # Verify Remote Streamable HTTP MCP endpoint (/mcp)
+        def _post_mcp(obj):
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{port}/mcp",
+                data=json.dumps(obj).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                raw_b = resp.read().decode("utf-8")
+                return resp.status, resp.headers.get("MCP-Protocol-Version"), (json.loads(raw_b) if raw_b else None)
+
+        st, proto, init_res = _post_mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+        assert st == 200 and proto == "2025-03-26"
+        assert init_res["result"]["serverInfo"]["name"] == "gpudyno"
+
+        st, _, notif_res = _post_mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        assert st == 202 and notif_res is None
+
+        st, _, tools_res = _post_mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert st == 200 and len(tools_res["result"]["tools"]) == 8
+
+        st, _, call_res = _post_mcp({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "predict_op", "arguments": {"op": "gemm", "m": 4096, "n": 4096, "k": 4096}},
+        })
+        assert st == 200 and call_res["result"]["isError"] is False
+        assert call_res["result"]["structuredContent"]["bottleneck"] == "TENSOR_COMPUTE"
+
+        # Remote /mcp must block arbitrary host file_path reads
+        st, _, sec_res = _post_mcp({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "dryrun_script", "arguments": {"file_path": "/etc/passwd"}},
+        })
+        assert st == 200 and sec_res["result"]["isError"] is True
+        assert "RemotePathNotAllowed" in sec_res["result"]["content"][0]["text"]
+
+        # GET /mcp must return 405 for stateless Streamable HTTP
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/mcp", timeout=5)
+            assert False, "Expected 405 on GET /mcp"
+        except urllib.error.HTTPError as e:
+            assert e.code == 405
+
         # Path traversal must be rejected cleanly (404)
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/docs/../pyproject.toml", timeout=5)

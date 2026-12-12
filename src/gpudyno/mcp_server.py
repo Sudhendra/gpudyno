@@ -40,8 +40,8 @@ from .ranker import rank_source_files
 from .sol import sol_headroom_file
 from .verifier import certify_receipt, compare_against_receipt
 
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
-DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 JSONRPC_PARSE_ERROR = -32700
 JSONRPC_INVALID_REQUEST = -32600
@@ -303,9 +303,24 @@ def _tool_size_workload(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_certify_receipt(args: dict[str, Any]) -> dict[str, Any]:
+    inline_receipt = args.get("receipt")
+    if inline_receipt is not None:
+        if isinstance(inline_receipt, str):
+            raw_text = inline_receipt
+        elif isinstance(inline_receipt, dict):
+            raw_text = json.dumps(inline_receipt)
+        else:
+            raise ValueError("Parameter 'receipt' must be a JSON object or JSON string.")
+        with tempfile.TemporaryDirectory(prefix="gpudyno_receipt_") as td:
+            p = Path(td) / "receipt.json"
+            p.write_text(raw_text, encoding="utf-8")
+            if args.get("include_sim_comparison", True):
+                return compare_against_receipt(p)
+            return certify_receipt(p)
+
     rp = args.get("receipt_path")
     if not rp:
-        raise ValueError("Missing required parameter 'receipt_path'.")
+        raise ValueError("Must provide either 'receipt_path' or inline 'receipt' JSON.")
     p = Path(rp).expanduser().resolve()
     if not p.exists():
         raise FileNotFoundError(f"Receipt file not found: {rp}")
@@ -618,9 +633,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "annotations": _ro_annotations("Bare-Metal GPU Receipt Certifier"),
         "inputSchema": {
             "type": "object",
-            "required": ["receipt_path"],
             "properties": {
-                "receipt_path": {"type": "string"},
+                "receipt_path": {"type": "string", "description": "Path to local verify_h200.py JSON receipt (stdio mode)."},
+                "receipt": {"type": "object", "description": "Inline verify_h200.py JSON receipt object (remote HTTP mode)."},
                 "include_sim_comparison": {"type": "boolean", "default": True},
             },
         },
@@ -687,12 +702,16 @@ def _read_resource(uri: str) -> dict[str, Any]:
     raise KeyError(f"Unknown resource URI: {uri}")
 
 
-class GpudynoMCPServer:
-    """Stateful JSON-RPC 2.0 MCP server handling stdio requests cleanly."""
+_REMOTE_DISALLOWED_PATH_KEYS = ("file_path", "before_path", "after_path", "receipt_path", "file_paths")
 
-    def __init__(self) -> None:
+
+class GpudynoMCPServer:
+    """JSON-RPC 2.0 MCP server supporting local stdio and remote Streamable HTTP."""
+
+    def __init__(self, *, remote: bool = False) -> None:
         self.initialized = False
         self.protocol_version = DEFAULT_PROTOCOL_VERSION
+        self.remote = remote
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
         """Process a single parsed JSON-RPC 2.0 message. Returns a response dict or None for notifications."""
@@ -747,6 +766,24 @@ class GpudynoMCPServer:
                 tool_args = {}
             if not isinstance(tool_args, dict):
                 return self._error(req_id, JSONRPC_INVALID_PARAMS, "Tool 'arguments' must be a JSON object.")
+
+            if self.remote:
+                bad_keys = [k for k in _REMOTE_DISALLOWED_PATH_KEYS if tool_args.get(k)]
+                if bad_keys:
+                    err_payload = {
+                        "error": "RemotePathNotAllowed",
+                        "message": (
+                            f"Remote HTTP MCP does not read server filesystem paths ({', '.join(bad_keys)}). "
+                            "Pass inline 'code', 'before_code'/'after_code', 'candidates', or 'receipt' instead."
+                        ),
+                    }
+                    return self._result(
+                        req_id,
+                        {
+                            "content": [{"type": "text", "text": json.dumps(err_payload, indent=2)}],
+                            "isError": True,
+                        },
+                    )
 
             # Isolate stdout during tool execution so user print() statements never corrupt stdio JSON-RPC
             captured_stdout = io.StringIO()
@@ -829,16 +866,25 @@ class GpudynoMCPServer:
 
 
 def get_client_config_snippets() -> dict[str, Any]:
-    """Return ready-to-paste MCP client configuration JSON for Claude Code, Cursor, and Codex."""
+    """Return ready-to-paste MCP client configuration snippets (remote Streamable HTTP + local stdio)."""
     return {
-        "claude_code_cli": "claude mcp add gpudyno -- gpudyno mcp",
-        "claude_desktop_or_cursor_mcp_json": {
+        "claude_code_remote_http": "claude mcp add --transport http gpudyno https://gpudyno.dev/mcp",
+        "claude_code_local_stdio": "claude mcp add gpudyno -- uvx gpudyno mcp",
+        "remote_streamable_http_json": {
             "mcpServers": {
                 "gpudyno": {
-                    "command": "gpudyno",
-                    "args": ["mcp"],
+                    "type": "http",
+                    "url": "https://gpudyno.dev/mcp",
                 }
             }
         },
-        "codex_toml": '[mcp_servers.gpudyno]\ncommand = "gpudyno"\nargs = ["mcp"]',
+        "claude_desktop_or_cursor_mcp_json": {
+            "mcpServers": {
+                "gpudyno": {
+                    "command": "uvx",
+                    "args": ["gpudyno", "mcp"],
+                }
+            }
+        },
+        "codex_toml": '[mcp_servers.gpudyno]\nurl = "https://gpudyno.dev/mcp"',
     }

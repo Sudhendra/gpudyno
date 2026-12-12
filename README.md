@@ -103,11 +103,14 @@ gpudyno certify data/real_h200_runpod.json
 
 ## MCP Server (Claude Code, Cursor, Codex)
 
-Connect `gpudyno` to your coding agent so it can check VRAM, Speed-of-Light headroom, and candidate diffs before touching a GPU:
+Connect `gpudyno` remotely over Streamable HTTP (zero local install) or locally over stdio:
 
 ```bash
-# Claude Code
-claude mcp add gpudyno -- gpudyno mcp
+# Remote Streamable HTTP (zero install)
+claude mcp add --transport http gpudyno https://gpudyno.dev/mcp
+
+# Local stdio (traces files directly in your workspace)
+claude mcp add gpudyno -- uvx gpudyno mcp
 
 # Print ready-to-paste config for Cursor, Claude Desktop, and Codex
 gpudyno mcp --print-config
