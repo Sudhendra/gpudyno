@@ -289,6 +289,14 @@ def test_http_api_router_and_live_server():
             assert resp.status == 200
             assert "openapi: 3.1.0" in resp.read().decode()
 
+        # Verify HEAD works for uptime monitors and link previews
+        for head_path in ("/", "/docs/", "/health"):
+            head_req = urllib.request.Request(f"http://127.0.0.1:{port}{head_path}", method="HEAD")
+            with urllib.request.urlopen(head_req, timeout=5) as resp:
+                assert resp.status == 200
+                assert int(resp.headers.get("Content-Length", "0")) > 0
+                assert resp.read() == b""
+
         # Path traversal must be rejected cleanly (404)
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/docs/../pyproject.toml", timeout=5)

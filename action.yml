@@ -1,5 +1,5 @@
 name: "gpudyno Pre-Flight GPU Gate"
-description: "Zero-GPU H200 SXM latency, VRAM/OOM, SOL headroom, and fusion regression gate for Pull Requests."
+description: "Catch GPU latency, VRAM, OOM, and fusion regressions on CPU-only GitHub Actions runners."
 author: "Sudhendra Kambhamettu"
 branding:
   icon: "cpu"

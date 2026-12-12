@@ -1,7 +1,7 @@
 [project]
 name = "gpudyno"
 version = "0.2.0"
-description = "Zero-GPU NVIDIA H200 SXM performance oracle, AI-agent Speed-of-Light pruner, CI PR gate, MCP server, and bare-metal cloud GPU hardware certifier"
+description = "Predict GPU latency, VRAM, and Speed-of-Light headroom on your CPU before renting a GPU."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

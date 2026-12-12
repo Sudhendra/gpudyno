@@ -78,7 +78,7 @@ class SameShapeAudit:
     total_pairs: int
     median_spread_pct: float  # Real latency spread across implementations of the same shape
     sol_physics_tau: float  # Theoretical SoL is constant within a shape -> 0.000
-    status: str  # "GAP" — requires PTX/IR features + residual ML trained on H200
+    status: str  # "GAP": requires PTX/IR features + residual ML trained on H200
 
 
 @dataclass

@@ -827,12 +827,12 @@ def analyze_kernel_source(
             hazards.append(f"{membars} MEMBAR.GPU ops detected (~{hw.membar_release_us} us warpgroup stall each).")
         if local_spills > 0:
             score -= min(25.0, local_spills * 4.0)
-            hazards.append(f"{local_spills} local-memory spill ops detected — register pressure will bottleneck SM.")
+            hazards.append(f"{local_spills} local-memory spill ops detected: register pressure will bottleneck SM.")
         if atomics > 3:
             score -= 6.0
             hazards.append(f"{atomics} global atomic/red ops (L2 red.v4.f32 serializes at ~17 ns/op).")
         if mufu > 4:
-            hazards.append(f"{mufu} exp2/MUFU calls — check MUFU ceiling (16 ops/clk/SM).")
+            hazards.append(f"{mufu} exp2/MUFU calls: check MUFU ceiling (16 ops/clk/SM).")
 
     return {
         "file": str(p),

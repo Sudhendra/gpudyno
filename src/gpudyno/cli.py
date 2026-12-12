@@ -1,4 +1,4 @@
-"""gpudyno — NVIDIA H200 SXM performance, sizing, and calibration CLI.
+"""gpudyno: NVIDIA H200 SXM performance, sizing, and calibration CLI.
 
 Designed with a minimal, systems-engineering terminal interface (perf / nvidia-smi style):
 no banners, no decorative art, explicit units, honest error bounds, and provenance tags.
@@ -391,7 +391,7 @@ def cmd_diff(
         f"[dim]({rep.after.status} | SOL={rep.after_sol.overall_sol_pct:.0f}% | {rep.after.primary_bottleneck})[/dim]"
     )
     if rep.verdict == "CRASH_DETECTED":
-        console.print("  verdict      [red]CRASH_DETECTED[/red] — fix runtime error caught on CPU before comparing.")
+        console.print("  verdict      [red]CRASH_DETECTED[/red] (fix runtime error caught on CPU before comparing).")
         for r in rep.failure_reasons:
             console.print(f"  [red]fail[/red]         {r}")
         raise typer.Exit(rep.exit_code or 1)
@@ -406,11 +406,11 @@ def cmd_diff(
     )
     if rep.verdict == "ABSTAIN":
         console.print(
-            f"  verdict      [yellow]ABSTAIN[/yellow] — delta ({rep.symmetric_diff_pct:.1f}%) is inside "
+            f"  verdict      [yellow]ABSTAIN[/yellow] (delta {rep.symmetric_diff_pct:.1f}% is inside "
             f"{rep.noise_floor_pct:.0f}% H200 hardware noise; run paired A/B on real GPU."
         )
     elif rep.verdict == "OOM_REGRESSION":
-        console.print("  verdict      [red]OOM_REGRESSION[/red] — candidate exceeds H200 VRAM ceiling.")
+        console.print("  verdict      [red]OOM_REGRESSION[/red] (candidate exceeds H200 VRAM ceiling).")
     else:
         console.print(
             f"  verdict      [green]{rep.verdict}[/green] ({rep.symmetric_diff_pct:.1f}% predicted delta; safe to prune slower candidate offline)."
@@ -486,7 +486,7 @@ def cmd_audit(
     console.print(f"  dense_gemm_trace_spread  {noise.get('dense_gemm_median_spread_pct')}%  [dim](p90-p10 / median)[/dim]")
     console.print(f"  cross_container_cv       {noise.get('modal_cross_container_median_cv_pct')}%  [dim](slow cloud nodes lag ~10%)[/dim]")
 
-    console.print("\n[bold]2a. Cross-Shape Workload Ordering (different sizes/loads — physics sanity check)[/bold]")
+    console.print("\n[bold]2a. Cross-Shape Workload Ordering (different sizes/loads, physics sanity check)[/bold]")
     t = _tbl()
     t.add_column("WORKLOAD FAMILY")
     t.add_column("SHAPES", justify="right")

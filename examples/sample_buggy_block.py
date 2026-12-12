@@ -1,4 +1,4 @@
-"""Intentional shape-mismatch bug (forgets SwiGLU chunk) — caught on CPU in <50ms by `gpudyno dryrun`."""
+"""Intentional shape-mismatch bug (forgets SwiGLU chunk), caught on CPU in <50ms by `gpudyno dryrun`."""
 
 import torch
 import torch.nn as nn

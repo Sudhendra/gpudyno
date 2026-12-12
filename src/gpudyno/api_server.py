@@ -136,38 +136,40 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
     static_root: Path | None = None
     serve_static: bool = True
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def _send_json(self, status: int, payload: dict[str, Any], send_body: bool = True) -> None:
         raw = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
-        self.wfile.write(raw)
+        if send_body:
+            self.wfile.write(raw)
 
-    def _send_file(self, path: Path, content_type: str) -> None:
+    def _send_file(self, path: Path, content_type: str, send_body: bool = True) -> None:
         raw = path.read_bytes()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(raw)
+        if send_body:
+            self.wfile.write(raw)
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
 
-    def do_GET(self) -> None:  # noqa: N802
+    def _handle_get(self, send_body: bool = True) -> None:
         clean = urlparse(self.path).path
         if clean == "/health" or clean.startswith("/v1/"):
             status, payload = dispatch_http_request("GET", self.path)
-            self._send_json(status, payload)
+            self._send_json(status, payload, send_body=send_body)
             return
 
         if clean == "/docs":
@@ -187,10 +189,20 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
                     return
             resolved = resolve_static_asset(self.path, root_dir=self.static_root)
             if resolved is not None:
-                self._send_file(*resolved)
+                self._send_file(*resolved, send_body=send_body)
                 return
 
-        self._send_json(HTTPStatus.NOT_FOUND, {"error": "NotFound", "message": f"Resource not found: {clean}"})
+        self._send_json(
+            HTTPStatus.NOT_FOUND,
+            {"error": "NotFound", "message": f"Resource not found: {clean}"},
+            send_body=send_body,
+        )
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._handle_get(send_body=True)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._handle_get(send_body=False)
 
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0") or "0")

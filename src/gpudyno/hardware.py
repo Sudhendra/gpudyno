@@ -196,7 +196,7 @@ class H200Spec:
 
 H200_SXM = H200Spec()
 
-# NVIDIA H100 SXM5 (80GB HBM3, 3.35 TB/s peak) — same Hopper GH100 compute die, slower HBM3
+# NVIDIA H100 SXM5 (80GB HBM3, 3.35 TB/s peak): same Hopper GH100 compute die, slower HBM3
 H100_SXM = H200Spec(
     name="NVIDIA H100 SXM5 (80GB HBM3)",
     arch="sm_90a (Hopper GH100)",

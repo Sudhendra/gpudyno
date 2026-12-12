@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
   "name": "io.github.Sudhendra/gpudyno",
-  "description": "Zero-GPU NVIDIA H200 SXM performance oracle, Speed-of-Light (SOL) pruner, VRAM/OOM dry-run tracer, compiler-IR kernel ranker, and cloud GPU certifier.",
+  "description": "Predict NVIDIA H200 latency, VRAM, OOM risk, and Speed-of-Light headroom on your CPU, rank CUDA/Triton kernels, and certify cloud GPUs.",
   "repository": {
     "url": "https://github.com/Sudhendra/gpudyno",
     "source": "github"

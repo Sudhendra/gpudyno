@@ -122,7 +122,7 @@ def simulate_serving_8xh200(cfg: ServingSimConfig, hw: H200Spec = H200_SXM) -> S
     """Simulate 8xH200 Muse Spark Open serving across c1, c4, c16, c32 concurrencies."""
     node_mult = hw.slow_node_multiplier if cfg.node_class == "slow" else 1.0
 
-    # 1. Cold 16k prefill chunk (ms) — grounded in ceiling_physics_v2 §2(b)
+    # 1. Cold 16k prefill chunk (ms), grounded in ceiling_physics_v2 §2(b)
     exp_cold = 103.0 / max(min(cfg.expert_hbm_eff + 0.21, 0.90), 0.30)  # ~124 ms now, 121 practical
     straggler_cold = 12.0 if cfg.routing_placement else 74.0
     comm_cold = 25.0 if cfg.overlap_collectives else 128.0
@@ -143,7 +143,7 @@ def simulate_serving_8xh200(cfg: ServingSimConfig, hw: H200Spec = H200_SXM) -> S
         "gaps": gaps_cold * node_mult,
     }
 
-    # 2. Warm forward (753 new tokens on ~80k prefix) — ceiling_physics_v2 §2(c)
+    # 2. Warm forward (753 new tokens on ~80k prefix), ceiling_physics_v2 §2(c)
     warm_gpu_ms = (
         11.3 / max(min(cfg.expert_hbm_eff + 0.10, 0.85), 0.35)
         + 1.5  # bf16 experts
@@ -154,7 +154,7 @@ def simulate_serving_8xh200(cfg: ServingSimConfig, hw: H200Spec = H200_SXM) -> S
     ) * node_mult
     warm_total_kb1_ms = warm_gpu_ms + cfg.warm_non_forward_ms
 
-    # 3. Decode steps per concurrency — ceiling_physics_v2 §2(a)
+    # 3. Decode steps per concurrency, ceiling_physics_v2 §2(a)
     # Real-popularity hard expert byte floors (ms): c1=1.91, c4=4.15, c16=6.84, c32=7.73
     exp_hard_ms = {1: 1.91, 4: 4.15, 16: 6.84, 32: 7.73}
     bf16_exp_hard = {1: 0.23, 4: 0.49, 16: 0.80, 32: 0.90}

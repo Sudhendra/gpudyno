@@ -2,9 +2,9 @@ openapi: 3.1.0
 info:
   title: gpudyno API
   version: 0.2.0
-  summary: Zero-GPU H200 SXM performance prediction, Speed-of-Light headroom, PR diff gate, compiler-IR kernel ranking, and hardware certification API.
+  summary: Predict GPU latency, VRAM, Speed-of-Light headroom, PR regressions, kernel occupancy, and cloud GPU health without a GPU.
   description: |
-    `gpudyno` predicts NVIDIA H200 SXM latency, VRAM footprint, OOM risk, Speed-of-Light (SOL) headroom, and cloud rental health directly from Python/PyTorch, Triton, and CUDA/PTX code without requiring a physical GPU.
+    `gpudyno` predicts NVIDIA H200 SXM latency, VRAM usage, OOM risk, Speed-of-Light (SOL) headroom, and cloud GPU health directly from PyTorch, Triton, and CUDA/PTX code on your CPU.
 
     ### Running Locally for Interactive Testing
     Start the local zero-dependency REST server and click **Test Request** on any endpoint below:

@@ -294,7 +294,7 @@ def render_unicode_roofline(
     )
     return Panel(
         body,
-        title=f"[bold bright_cyan]EMPIRICAL H200 SXM ROOFLINE ({dtype.upper()})  —  DATASHEET VS MEASURED SILICON[/bold bright_cyan]",
+        title=f"[bold bright_cyan]EMPIRICAL H200 SXM ROOFLINE ({dtype.upper()}) | DATASHEET VS MEASURED SILICON[/bold bright_cyan]",
         border_style="cyan",
         box=box.ROUNDED,
         padding=(1, 2),
@@ -359,7 +359,7 @@ def render_whatif_panel(
     )
     return Panel(
         Group(t, summary),
-        title=f"[bold white]WHAT-IF COUNTERFACTUAL  —  {title}[/bold white]",
+        title=f"[bold white]WHAT-IF COUNTERFACTUAL | {title}[/bold white]",
         border_style="bright_green" if delta_pct > 2 else "bright_red" if delta_pct < -2 else "yellow",
         box=box.ROUNDED,
         padding=(0, 2),
@@ -433,7 +433,7 @@ def render_burn_timeline_panel(
     )
     return Panel(
         body,
-        title="[bold bright_cyan]FLEET BURN-RATE REPLAY  —  WHERE GPU DOLLARS ACTUALLY DIE[/bold bright_cyan]",
+        title="[bold bright_cyan]FLEET BURN-RATE REPLAY | WHERE GPU DOLLARS ACTUALLY DIE[/bold bright_cyan]",
         border_style="cyan",
         box=box.HEAVY,
         padding=(1, 2),
@@ -453,7 +453,7 @@ def render_abstention_panel(
     winner = name_a if us_a < us_b else name_b
     if abstain:
         verdict = (
-            f"[bold yellow]ABSTAIN — WITHIN {hw.abstention_threshold*100:.0f}% H200 HARDWARE NOISE FLOOR[/bold yellow]\n"
+            f"[bold yellow]ABSTAIN: WITHIN {hw.abstention_threshold*100:.0f}% H200 HARDWARE NOISE FLOOR[/bold yellow]\n"
             f"Predicted delta is only [bold]{rel_diff*100:.2f}%[/bold] ({name_a}: {us_a:.2f} us vs {name_b}: {us_b:.2f} us).\n"
             "Cross-container H200 variance (1.2-4.6%) and single-case spread (~5%) exceed this gap.\n"
             "[bold white]Action:[/bold white] Dispatch paired A/B benchmark to a single real H200 container."
@@ -461,7 +461,7 @@ def render_abstention_panel(
         border = "yellow"
     else:
         verdict = (
-            f"[bold bright_green]CONFIDENT RANKING  —  {winner} WINS BY {rel_diff*100:.1f}%[/bold bright_green]\n"
+            f"[bold bright_green]CONFIDENT RANKING | {winner} WINS BY {rel_diff*100:.1f}%[/bold bright_green]\n"
             f"{name_a}: {us_a:.2f} us  vs  {name_b}: {us_b:.2f} us  (exceeds {hw.abstention_threshold*100:.0f}% noise floor).\n"
             "[bold white]Action:[/bold white] Safe to prune slower candidate offline without renting an H200."
         )

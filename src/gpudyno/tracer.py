@@ -891,7 +891,7 @@ def trace_pytorch_file(
             crash_location=_extract_crash_location(exc, p),
             entry_used=entry_used or p.name,
             notes=[
-                "Caught real PyTorch execution error on CPU via FakeTensorMode — zero GPU dollars spent."
+                "Caught real PyTorch execution error on CPU via FakeTensorMode (zero GPU dollars spent)."
             ],
         )
 

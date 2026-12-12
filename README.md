@@ -1,112 +1,172 @@
 # gpudyno
 
-Zero-GPU NVIDIA H200 SXM performance oracle, AI-agent Speed-of-Light (SOL) pruner, GitHub Actions CI regression gate, MCP server, and bare-metal cloud GPU hardware certifier.
+**Predict GPU performance on your CPU.**
 
-**Live Workbench:** [gpudyno.dev](https://gpudyno.dev) | **Scalar Docs & API:** [gpudyno.dev/docs](https://gpudyno.dev/docs/) | **License:** Apache-2.0
+Trace PyTorch models and Triton or CUDA kernels, size GPU fleets, catch VRAM and latency regressions in CI, and check cloud GPU health before you rent a GPU.
 
-![gpudyno Closed-Loop Architecture](docs/assets/architecture.svg)
+[Live Workbench (gpudyno.dev)](https://gpudyno.dev) &middot; [Scalar Docs & API](https://gpudyno.dev/docs/) &middot; [OpenAPI Spec](docs/openapi.yaml) &middot; [Apache-2.0](LICENSE)
 
----
-
-## Core Capabilities
-
-| Surface | Command / Entrypoint | What It Solves |
-| :--- | :--- | :--- |
-| **Zero-GPU Dry-Run** | `gpudyno dryrun model.py [--backward]` | Traces unmodified PyTorch scripts on CPU via `FakeTensorMode` (0 GPU, 0 weight RAM). Catches shape/dtype crashes in under 50 ms, computes VRAM breakdown and OOM risk, predicts H200 step latency (95% CI), and flags unfused elementwise chains. |
-| **SOL Headroom Oracle** | `gpudyno sol model.py` | Computes `% of H200 Speed-of-Light`, recoverable microseconds, fusion wins, and an explicit `stop_optimizing` budget flag so engineers and coding agents stop burning tokens near silicon ceilings. |
-| **Noise-Aware Diff & CI Gate** | `gpudyno diff a.py b.py` + `.github/actions/gpudyno-gate` | Compares baseline vs candidate on CPU with 6% H200 hardware noise-floor abstention, VRAM/OOM regression checks, monthly fleet `$` delta, and sticky GitHub PR comments on CPU-only runners. |
-| **MCP Server for AI Agents** | `gpudyno mcp` | Spec-compliant JSON-RPC 2.0 MCP stdio server (8 tools, 2 resources, strict `stdout` isolation) for Claude Code, Cursor, Codex, and custom RL kernel loops. |
-| **Compiler-IR Kernel Ranker** | `gpudyno predict kernel k.cu` / `gpudyno rank *.cu` | Parses `ptxas -v` registers/SMEM/spills, Hopper SM90A warp occupancy, WGMMA vs legacy MMA, TMA, and Triton `@triton.autotune` configs with L2 ridge residual ranking and conformal abstention. |
-| **Multi-GPU LLM Sizing** | `gpudyno size --model llama-3-70b --dtype fp8` | Compares H200, H100, A100, and L40S for VRAM fit (weights + KV cache), TTFT, tok/s/user, hourly rental cost, and `$/1M tokens`. |
-| **Cloud Hardware Certifier** | `verify_h200.py --soak 60` + `gpudyno certify` | Runs 20 Hz NVML telemetry, 60-second first-minute thermal soak, ECC SBE/DBE deltas, PCIe H2D/D2H, and local NVMe I/O checks; emits a tamper-evident SHA-256 `PASS / DEGRADED / LEMON` certificate. |
+<a href="https://gpudyno.dev">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/preview-light.png">
+    <img alt="gpudyno workbench showing H200 SXM package schematic, Hopper die map, and zero-GPU FakeTensor trace" src="docs/assets/preview-dark.png">
+  </picture>
+</a>
 
 ---
 
-## Blind Bare-Metal H200 SXM Validation
+## Why gpudyno
 
-Validated blindly against a rented RunPod NVIDIA H200 SXM (`data/real_h200_runpod.json`, 13 workloads including 2 held-out Llama-3 8B Transformer blocks):
+Renting an H200 SXM node just to find a shape mismatch, an OOM, an unfused elementwise chain, or a thermal-throttling lemon wastes GPU hours and slows down iteration. `gpudyno` runs locally on any CPU in under 50 ms with zero GPU and zero weight RAM, giving you physics-grounded numbers before you touch cloud compute.
 
-- **5.03% MAPE** | **3.74% median APE** | **Kendall tau = 0.974** | **84.6% 95%-CI coverage**
-- Held-out Llama-3 8B block (fused RMSNorm): Predicted `1,370.93 us` vs Measured `1,382.93 us` (**-0.9%**, IN 95% CI)
-- Held-out Llama-3 8B block (unfused RMSNorm): Predicted `1,520.05 us` vs Measured `1,558.50 us` (**-2.5%**, IN 95% CI)
+| Command | What it does |
+| :--- | :--- |
+| `gpudyno dryrun model.py [--backward]` | Traces unmodified PyTorch scripts on CPU via `FakeTensorMode`. Catches shape and dtype crashes, estimates peak VRAM and OOM risk, predicts H200 step latency with a 95% confidence interval, and flags unfused chains. |
+| `gpudyno sol model.py` | Reports `% of Speed-of-Light` headroom, recoverable microseconds, fusion wins, and a `stop_optimizing` flag so developers and coding agents know when to stop tuning. |
+| `gpudyno diff a.py b.py` | Compares two variants on CPU using a 6% H200 hardware noise floor (deltas inside hardware jitter return `ABSTAIN`), checks VRAM/OOM regressions, estimates monthly fleet cost impact, and renders a GitHub PR comment. |
+| `gpudyno mcp` | Runs a JSON-RPC 2.0 MCP server over stdio (8 read-only tools, 2 resources, isolated stdout) for Claude Code, Cursor, Codex, and custom agent loops. |
+| `gpudyno predict kernel k.cu` / `rank` | Parses `ptxas -v` register/SMEM/spill output, Hopper SM90A warp occupancy, WGMMA/TMA instructions, and Triton `@triton.autotune` configs to rank kernel variants. |
+| `gpudyno size --model llama-3-70b` | Compares H200, H100, A100, and L40S for VRAM fit (weights + KV cache), TTFT, tokens/sec/user, hourly rate, and `$/1M tokens`. |
+| `verify_h200.py --soak 60` + `certify` | Runs a 60-second bare-metal thermal soak with 20 Hz NVML telemetry, ECC SBE/DBE deltas, PCIe H2D/D2H, and local NVMe checks, then issues a signed `PASS / DEGRADED / LEMON` receipt. |
 
-Reproduce locally with zero GPU:
+---
+
+## Quickstart
+
+Requires Python 3.11+. No CUDA toolkit or local GPU needed.
+
+```bash
+# Run without cloning (once v0.2.0 is live on PyPI)
+uvx gpudyno dryrun model.py
+
+# Or install with CPU-only PyTorch for FakeTensor tracing
+pip install --index-url https://download.pytorch.org/whl/cpu torch
+pip install gpudyno
+```
+
+From source:
+
+```bash
+git clone https://github.com/Sudhendra/gpudyno.git
+cd gpudyno
+pip install --index-url https://download.pytorch.org/whl/cpu torch
+pip install -e .
+```
+
+Try the included examples on your CPU:
+
+```bash
+gpudyno dryrun examples/sample_transformer_block.py
+gpudyno sol examples/sample_unfused_block.py
+gpudyno diff examples/sample_transformer_block.py examples/sample_unfused_block.py
+gpudyno size --model llama-3-70b --dtype fp8 --users 8
+gpudyno predict kernel examples/sample_triton_gemm.py
+```
+
+### Example output
+
+```text
+$ gpudyno sol examples/sample_unfused_block.py
+sample_unfused_block.py  priority=HIGH  (NVIDIA H200 SXM (141GB HBM3e) | pytorch_faketensor)
+  overall_sol   91.3%   (pred=1,520.0 us | sol=1,388.4 us | headroom=131.6 us)
+  stop_tuning   NO      (threshold=85% | fusion_win=164.5 us)
+  guidance      HIGH ROI fusion win: 2 unfused op chain(s) waste ~164.5 us (10.8% of step).
+                Fuse via torch.compile or F.rms_norm before writing custom CUDA.
+```
+
+---
+
+## Blind H200 SXM Validation
+
+Validated blindly against a rented bare-metal NVIDIA H200 SXM (`data/real_h200_runpod.json`, 13 workloads including 2 held-out Llama-3 8B Transformer blocks):
+
+| Metric | Result |
+| :--- | :--- |
+| Mean Absolute Percentage Error (MAPE) | **5.03%** |
+| Median APE | **3.74%** |
+| Rank correlation (Kendall tau) | **0.974** |
+| 95% CI coverage | **84.6%** |
+| Held-out Llama-3 8B block (fused RMSNorm) | Predicted `1,370.93 us` vs Measured `1,382.93 us` (**-0.9%**, in 95% CI) |
+| Held-out Llama-3 8B block (unfused RMSNorm) | Predicted `1,520.05 us` vs Measured `1,558.50 us` (**-2.5%**, in 95% CI) |
+
+Reproduce locally on CPU:
 
 ```bash
 gpudyno compare data/real_h200_runpod.json
 gpudyno certify data/real_h200_runpod.json
 ```
 
----
-
-## Installation & Quickstart
-
-Requires Python 3.11+ (no CUDA toolkit or GPU needed locally):
-
-```bash
-# Instant zero-clone execution via uvx (once published to PyPI)
-uvx gpudyno dryrun model.py
-
-# Or install from source with CPU-only PyTorch for FakeTensor tracing
-pip install --index-url https://download.pytorch.org/whl/cpu torch
-git clone https://github.com/Sudhendra/gpudyno.git
-cd gpudyno
-pip install -e .
-```
-
-Try the core workflow:
-
-```bash
-gpudyno dryrun examples/sample_transformer_block.py
-gpudyno sol examples/sample_unfused_block.py
-gpudyno diff examples/sample_transformer_block.py examples/sample_unfused_block.py
-gpudyno predict kernel examples/sample_triton_gemm.py
-```
+![gpudyno Closed-Loop Architecture](docs/assets/architecture.svg)
 
 ---
 
-## MCP Setup (Claude Code, Cursor, Codex)
+## MCP Server (Claude Code, Cursor, Codex)
+
+Connect `gpudyno` to your coding agent so it can check VRAM, Speed-of-Light headroom, and candidate diffs before touching a GPU:
 
 ```bash
 # Claude Code
 claude mcp add gpudyno -- gpudyno mcp
 
-# Print JSON/TOML snippets for Cursor, Claude Desktop, and Codex
+# Print ready-to-paste config for Cursor, Claude Desktop, and Codex
 gpudyno mcp --print-config
 ```
 
+Exposed read-only tools: `dryrun_script`, `sol_headroom`, `diff_variants`, `predict_op`, `analyze_kernel`, `rank_kernels`, `size_workload`, and `certify_receipt`.
+
 ---
 
-## GitHub Actions CI PR Gate
+## GitHub Actions PR Gate
 
-Drop `.github/workflows/gpudyno-pr-gate.yml` into your repo to block VRAM/OOM, fusion, and latency regressions on CPU-only `ubuntu-latest` runners:
+Block OOMs, unfused chains, and H200 latency regressions on standard CPU-only `ubuntu-latest` runners:
 
 ```yaml
-- uses: Sudhendra/gpudyno@v0.2.0
-  with:
-    target-file: models/transformer_block.py
-    dtype: bf16
-    max-latency-regression: "6.0"
-    fail-on-oom: "true"
-    fail-on-new-fusion-chains: "true"
+name: gpudyno PR Gate
+on: [pull_request]
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Sudhendra/gpudyno@v0.2.0
+        with:
+          target-file: models/transformer_block.py
+          dtype: bf16
+          max-latency-regression: "6.0"
+          fail-on-oom: "true"
+          fail-on-new-fusion-chains: "true"
 ```
 
 ---
 
-## Web Playground & Scalar Docs
+## Web Workbench, Scalar Docs, and REST API
 
-Launch the zero-install browser playground, Scalar Docs, and OpenAPI 3.1 REST API in one command:
+Use the hosted instance at [gpudyno.dev](https://gpudyno.dev) and [gpudyno.dev/docs](https://gpudyno.dev/docs/), or run the same zero-dependency server locally:
 
 ```bash
 gpudyno api --host 127.0.0.1 --port 8787
-# Playground:  http://127.0.0.1:8787/
+# Workbench:   http://127.0.0.1:8787/
 # Scalar Docs: http://127.0.0.1:8787/docs/
+# Health:      http://127.0.0.1:8787/health
 ```
 
-Or preview the guides with Scalar CLI directly:
+---
+
+## Cloud GPU Hardware Certifier
+
+Run the standalone probe on a freshly rented H200 node to verify sustained clocks, HBM bandwidth, ECC health, PCIe throughput, and local NVMe before starting a training job:
 
 ```bash
-cd docs && npx @scalar/cli project preview
+# On the rented GPU node
+python3 scripts/verify_h200.py --soak 60 --output receipt.json
+
+# Verify locally (tamper-evident SHA-256 digest + PASS / DEGRADED / LEMON verdict)
+gpudyno certify receipt.json
 ```
 
 ---
@@ -121,4 +181,4 @@ pytest -v
 
 ## License
 
-The `gpudyno` client, CLI, `FakeTensor` tracer, MCP server, GitHub Action, and hardware certifier probe are licensed under **Apache-2.0** (see [`LICENSE`](LICENSE)). Continuously updated multi-GPU calibration packs and hosted team/fleet services are offered separately.
+The `gpudyno` client, CLI, `FakeTensor` tracer, MCP server, GitHub Action, web workbench, and hardware certifier probe are licensed under **Apache-2.0** (see [`LICENSE`](LICENSE)). Continuously updated multi-GPU calibration packs and hosted team services are offered separately.

@@ -41,7 +41,7 @@ An inventory of data that exists on disk today (openGPU ledger at `~/.ogpu`, OKC
 | Self-calibration inside submissions (`FLUSH_VALIDATE`, `FIXED_COST`, `BAKE`) | Every `prepare()` log | Warm vs cold TB/s on 6.3 and 16.8 MB probes; graph fixed cost (one node 4.53 µs, two nodes 5.47 µs); per-shape micro-benchmarks of candidate kernels with the chosen dispatch | Not persisted outside the log |
 | Nsight profiles | 12 `nsys-rep` (decode layer, RunPod), 1 `ncu-rep` (prefill), `profile066_001` with full `ncu --set full` and PC sampling (bf16 projection, Modal) | Per-kernel durations, grid/block/registers/smem; on Modal: DRAM bytes/s, issue active, warps active, instruction counts, long-scoreboard stalls, PC samples | Only a handful of kernels; not linked to the ledger |
 | Experiment logs (`EXPERIMENTS.md`, `okloop/LEARNINGS.md`, ~70 bf16 experiment dirs, ~60 `submission_*.py` variants) | Hundreds of labelled (candidate, shape, µs or ratio) observations | Effect sizes with sign, including about 60 measured negative results with 16–20 paired cold-L2 reps each | Free text; needs extraction |
-| Public: alygg77 `H200_MEASURED_FACTS.md` (Apache-2.0) | ~100 bullets | Measured H200 parameters (§4.5) and judge-noise observations (§3) | — |
+| Public: alygg77 `H200_MEASURED_FACTS.md` (Apache-2.0) | ~100 bullets | Measured H200 parameters (§4.5) and judge-noise observations (§3) | - |
 
 Two things stand out. First, the labelled observations exist but are scattered across logs and markdown; a one-off extraction would produce a few hundred training rows at zero GPU cost. Second, nothing records the state of the GPU during a run, so none of the variance in those rows can be explained after the fact.
 
@@ -275,7 +275,7 @@ Total GPU spend across both OKC tracks was about $2,600: $202 of RunPod pod time
 
 | Where the money went | Runs | Cost | Share |
 |---|---:|---:|---:|
-| Pod idle and overhead (pod time minus job time) | — | $121.0 | 60% |
+| Pod idle and overhead (pod time minus job time) | - | $121.0 | 60% |
 | Infrastructure loss (lost, hang, timeout, launch error) | 117 | $23.3 | 12% |
 | Probes, profiles and compile runs with no score | 379 | $22.7 | 11% |
 | Timed candidates that did not beat the incumbent | 72 | $18.7 | 9% |
