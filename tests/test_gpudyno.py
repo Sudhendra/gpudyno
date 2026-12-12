@@ -268,6 +268,35 @@ def test_faketensor_dryrun_crash_fusion_and_backward():
     assert d_bwd["vram_breakdown_gb"]["optimizer"] > 2.0
 
 
+def test_faketensor_module_conversion_and_tied_weights(tmp_path: Path):
+    """Regression test for PyTorch 2.15+ FakeTensor Module._apply swap_tensors weakref error."""
+    from gpudyno.dryrun import dryrun_file
+    from gpudyno.tracer import torch_available
+
+    if not torch_available():
+        return
+
+    script = tmp_path / "tied_cast.py"
+    script.write_text(
+        "import torch, torch.nn as nn\n"
+        "class Model(nn.Module):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.emb = nn.Linear(1024, 1024, bias=False)\n"
+        "        self.head = nn.Linear(1024, 1024, bias=False)\n"
+        "        self.head.weight = self.emb.weight\n"
+        "    def forward(self, x):\n"
+        "        assert self.head.weight is self.emb.weight\n"
+        "        return self.head(self.emb(x))\n"
+        "def get_inputs():\n"
+        "    return [torch.randn(4, 128, 1024, dtype=torch.bfloat16, device='cuda')]\n"
+    )
+    rep = dryrun_file(script, dtype="bf16")
+    assert rep.status == "OK", f"Unexpected status: {rep.status} ({rep.crash_message})"
+    assert rep.trace_mode == "pytorch_faketensor"
+    assert len(rep.ops) >= 2
+
+
 def test_honest_same_shape_audit():
     db = Path("data/gpudyno.db")
     if not db.exists():

@@ -321,6 +321,51 @@ def _shim_cuda_for_cpu_dryrun(torch: Any):
         a2, kw2 = _rewrite_cuda_args(args, kwargs)
         return orig_module_to(self, *a2, **kw2)
 
+    def _safe_fake_module_apply(self, fn, recurse=True):
+        """Convert module parameters/buffers under FakeTensorMode without swap_tensors.
+
+        PyTorch 2.15+ routes FakeTensor parameters in Module._apply() through
+        torch.utils.swap_tensors(), which fails when FakeTensor carries internal weakrefs.
+        """
+        memo: dict[int, Any] = {}
+
+        def _apply_rec(mod: Any, do_recurse: bool) -> Any:
+            if do_recurse:
+                for child in mod.children():
+                    if type(child)._apply is _safe_fake_module_apply:
+                        _apply_rec(child, True)
+                    else:
+                        child._apply(fn)
+            for key, param in list(mod._parameters.items()):
+                if param is None:
+                    continue
+                pid = id(param)
+                if pid in memo:
+                    mod._parameters[key] = memo[pid]
+                    continue
+                with torch.no_grad():
+                    param_applied = fn(param)
+                if param_applied is param:
+                    memo[pid] = param
+                    continue
+                out_param = (
+                    param_applied
+                    if isinstance(param_applied, torch.nn.Parameter)
+                    else torch.nn.Parameter(param_applied, requires_grad=param.requires_grad)
+                )
+                if param.grad is not None:
+                    with torch.no_grad():
+                        grad_applied = fn(param.grad)
+                    out_param.grad = grad_applied.requires_grad_(param.grad.requires_grad)
+                memo[pid] = out_param
+                mod._parameters[key] = out_param
+            for key, buf in list(mod._buffers.items()):
+                if buf is not None:
+                    mod._buffers[key] = fn(buf)
+            return mod
+
+        return _apply_rec(self, recurse)
+
     _patch(torch.cuda, "is_available", lambda: True)
     _patch(torch.cuda, "device_count", lambda: 1)
     _patch(torch.cuda, "current_device", lambda: 0)
@@ -332,6 +377,7 @@ def _shim_cuda_for_cpu_dryrun(torch: Any):
     _patch(torch.Tensor, "cuda", lambda self, device=None, non_blocking=False, memory_format=torch.preserve_format: self)
     _patch(torch.nn.Module, "cuda", lambda self, device=None: self)
     _patch(torch.nn.Module, "to", _fake_module_to)
+    _patch(torch.nn.Module, "_apply", _safe_fake_module_apply)
     try:
         yield
     finally:
