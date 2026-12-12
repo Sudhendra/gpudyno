@@ -79,13 +79,13 @@
     <header>
       <div class="title"><strong>gpudyno</strong> · design options (gpt-6.3-astra medium)</div>
       <div class="tabs" role="group" aria-label="Design options">
-        <button type="button" data-src="./option-a/index.html" aria-pressed="true">Option A · Split-Stage Instrument</button>
-        <button type="button" data-src="./option-b/index.html" aria-pressed="false">Option B · Hardware Workbench</button>
-        <button type="button" data-src="./option-c/index.html" aria-pressed="false">Option C · Silicon Monograph</button>
+        <button type="button" data-src="/options/option-a/index.html" aria-pressed="true">Option A · Split-Stage Instrument</button>
+        <button type="button" data-src="/options/option-b/index.html" aria-pressed="false">Option B · Hardware Workbench</button>
+        <button type="button" data-src="/options/option-c/index.html" aria-pressed="false">Option C · Silicon Monograph</button>
       </div>
-      <a id="open-full" class="open-link" href="./option-a/index.html" target="_blank" rel="noopener noreferrer">open full tab ↗</a>
+      <a id="open-full" class="open-link" href="/options/option-a/index.html" target="_blank" rel="noopener noreferrer">open full tab ↗</a>
     </header>
-    <iframe id="stage" src="./option-a/index.html" title="gpudyno design option preview"></iframe>
+    <iframe id="stage" src="/options/option-a/index.html" title="gpudyno design option preview"></iframe>
     <script>
       const btns = Array.from(document.querySelectorAll("button[data-src]"));
       const stage = document.getElementById("stage");

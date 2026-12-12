@@ -177,6 +177,14 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if self.serve_static:
+            base = (self.static_root or _repo_root()).resolve()
+            if clean != "/" and not clean.endswith("/"):
+                maybe_dir = (base / "web" / clean.lstrip("/")).resolve()
+                if maybe_dir.is_relative_to((base / "web").resolve()) and maybe_dir.is_dir():
+                    self.send_response(HTTPStatus.MOVED_PERMANENTLY)
+                    self.send_header("Location", f"{clean}/")
+                    self.end_headers()
+                    return
             resolved = resolve_static_asset(self.path, root_dir=self.static_root)
             if resolved is not None:
                 self._send_file(*resolved)
