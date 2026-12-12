@@ -279,11 +279,11 @@ def test_http_api_router_and_live_server():
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
             assert resp.status == 200
             html = resp.read().decode()
-            assert "gpudyno" in html and "tab-dryrun" in html
+            assert "gpudyno" in html and "Predict GPU performance" in html and 'id="bench"' in html
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/docs/", timeout=5) as resp:
             assert resp.status == 200
-            assert "Scalar" in resp.read().decode()
+            assert "gpudyno" in resp.read().decode()
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/docs/openapi.yaml", timeout=5) as resp:
             assert resp.status == 200

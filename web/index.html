@@ -1,228 +1,106 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="light dark" />
-    <title>gpudyno: Zero-GPU H200 Pre-Flight Simulator &amp; SOL Oracle</title>
-    <meta
-      name="description"
-      content="Predict NVIDIA H200 SXM latency, peak VRAM, OOM risk, Speed-of-Light headroom, and $/1M tokens on CPU in under 50 ms before renting a GPU."
-    />
-    <link rel="stylesheet" href="./styles.css" />
-  </head>
-  <body>
-    <header class="site-header">
-      <div class="container header-inner">
-        <div class="brand">
-          <span class="brand-name">gpudyno</span>
-          <span class="version-pill">v0.2.0</span>
-          <span class="tagline">Zero-GPU Pre-Flight Simulator</span>
-        </div>
-        <nav class="top-links" aria-label="Primary links">
-          <a href="/docs/">Scalar Docs &amp; API</a>
-          <a href="https://github.com/Sudhendra/gpudyno" target="_blank" rel="noopener noreferrer">GitHub</a>
-        </nav>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>gpudyno · Predict GPU performance on your CPU</title>
+<meta name="description" content="Zero-GPU NVIDIA H200 SXM performance oracle, Speed-of-Light (SOL) pruner, VRAM/OOM dry-run tracer, GitHub Actions PR gate, MCP server, and cloud GPU hardware certifier.">
+<link rel="canonical" href="https://gpudyno.dev/">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://gpudyno.dev/">
+<meta property="og:title" content="gpudyno · Predict GPU performance on your CPU">
+<meta property="og:description" content="Trace PyTorch models and Triton kernels, size GPU fleets, and catch latency/VRAM regressions on CPU in under 50 ms before renting a GPU.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="styles.css">
+<script defer src="app.js"></script>
+</head>
+<body id="top">
+<a class="skip" href="#bench">Skip to workbench</a>
+<div class="shell">
+<header>
+<a class="brand" href="#top"><svg width="32" height="26" viewBox="0 0 32 26" aria-hidden="true"><path fill="currentColor" d="M0 23 9 3h6L6 23zm9 0L18 3h6l-9 20zm9 0L27 3h5l-9 20z"/></svg>gpudyno</a>
+<nav><a href="#validation">Validation</a><a href="/docs/">Scalar Docs ↗</a><a href="https://github.com/Sudhendra/gpudyno">GitHub ↗</a>
+<div class="switch" role="group" aria-label="Theme">
+<button title="System" aria-label="System" data-theme="system"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="11" rx="1"/><path d="M10 14v3m-4 0h8"/></svg></button>
+<button title="Light" aria-label="Light" data-theme="light"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="4"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M4 4l1 1m10 10 1 1M4 16l1-1M15 5l1-1"/></svg></button>
+<button title="Dark" aria-label="Dark" data-theme="dark"><svg viewBox="0 0 20 20"><path d="M17 12A7.5 7.5 0 0 1 8 3a7.6 7.6 0 1 0 9 9Z"/></svg></button>
+</div></nav>
+</header>
+<section class="hero">
+    <div>
+    <div class="meta"><span>DOC REV <b>0.2.0</b></span><span>TARGET <b>SM_90A</b></span><span>LICENSE <b>APACHE-2.0</b></span></div>
+      <h1>Predict GPU performance<br>on your CPU.</h1>
+      <p>Trace PyTorch models and Triton kernels, size GPU fleets, and catch latency regressions before you rent a GPU.</p>
+      <div class="dock">
+        <div id="tabs" role="group" aria-label="Command type"><button aria-pressed="true">CLI</button><button aria-pressed="false">MCP</button><button aria-pressed="false">GitHub Actions</button></div>
+        <div class="command"><span id="prompt">$</span><code id="command">uvx gpudyno dryrun model.py</code><button id="copy" data-copy="command" aria-label="Copy command"><svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1"/><path d="M3 11H2V2h9v1"/></svg><span>Copy</span></button></div>
       </div>
-    </header>
-
-    <main class="container main-content">
-      <section class="hero">
-        <h1>Predict H200 latency, VRAM, and bottlenecks on CPU in &lt;50 ms.</h1>
-        <p class="hero-sub">
-          Calibrated on bare-metal NVIDIA H200 SXM silicon (<strong>5.03% MAPE</strong>,
-          <strong>-0.9%</strong> blind error on held-out Llama-3 8B blocks). Zero GPU required.
-        </p>
-
-        <div class="install-bar" role="region" aria-label="Quick install commands">
-          <div class="install-cmd">
-            <span class="cmd-label">CLI</span>
-            <code id="cmd-cli">uvx gpudyno dryrun model.py</code>
-            <button type="button" class="copy-btn" data-copy="cmd-cli">Copy</button>
-          </div>
-          <div class="install-cmd">
-            <span class="cmd-label">MCP</span>
-            <code id="cmd-mcp">claude mcp add gpudyno -- gpudyno mcp</code>
-            <button type="button" class="copy-btn" data-copy="cmd-mcp">Copy</button>
-          </div>
-        </div>
-      </section>
-
-      <section class="playground" aria-label="Interactive GPU Simulator Playground">
-        <div class="tablist" role="tablist" aria-label="Simulation modes">
-          <button
-            type="button"
-            role="tab"
-            id="tab-dryrun"
-            aria-selected="true"
-            tabindex="0"
-            data-panel="panel-dryrun"
-          >
-            Dry-Run &amp; SOL Oracle
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-size"
-            aria-selected="false"
-            tabindex="-1"
-            data-panel="panel-size"
-          >
-            LLM Workload Sizer
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="tab-diff"
-            aria-selected="false"
-            tabindex="-1"
-            data-panel="panel-diff"
-          >
-            Variant Diff &amp; PR Gate
-          </button>
-        </div>
-
-        <!-- TAB 1: DRY-RUN & SOL ORACLE -->
-        <div id="panel-dryrun" role="tabpanel" aria-labelledby="tab-dryrun">
-          <div class="panel-card">
-            <div class="controls-row">
-              <div class="preset-group" role="group" aria-label="Code presets">
-                <span class="field-label">Presets:</span>
-                <button type="button" class="chip active" data-preset="llama_fused">Llama-3 Block (Fused)</button>
-                <button type="button" class="chip" data-preset="llama_unfused">Unfused RMSNorm Trap</button>
-                <button type="button" class="chip" data-preset="buggy_shape">Shape Crash Bug</button>
-                <button type="button" class="chip" data-preset="triton_gemm">Hopper Triton GEMM</button>
-              </div>
-              <div class="inline-options">
-                <label>
-                  <span>GPU</span>
-                  <select id="dryrun-gpu">
-                    <option value="h200" selected>H200 SXM (141 GB)</option>
-                    <option value="h100">H100 SXM5 (80 GB)</option>
-                    <option value="a100">A100 80GB</option>
-                    <option value="l40s">L40S 48GB</option>
-                  </select>
-                </label>
-                <label>
-                  <span>DType</span>
-                  <select id="dryrun-dtype">
-                    <option value="bf16" selected>BF16</option>
-                    <option value="fp16">FP16</option>
-                    <option value="fp8">FP8</option>
-                    <option value="fp32">FP32</option>
-                  </select>
-                </label>
-                <label class="checkbox-label">
-                  <input type="checkbox" id="dryrun-backward" />
-                  <span>Backward + AdamW</span>
-                </label>
-              </div>
-            </div>
-
-            <div class="split-grid">
-              <div class="editor-col">
-                <label class="field-label" for="dryrun-code">PyTorch / Triton / CUDA Source</label>
-                <textarea id="dryrun-code" class="code-input" spellcheck="false" rows="16"></textarea>
-                <div class="action-row">
-                  <button type="button" id="btn-run-dryrun" class="btn-primary">Run Pre-Flight on CPU</button>
-                  <span id="dryrun-timing" class="muted-meta"></span>
-                </div>
-              </div>
-              <div class="results-col" id="dryrun-results" aria-live="polite">
-                <p class="empty-state">Click <strong>Run Pre-Flight on CPU</strong> to trace on FakeTensorMode.</p>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- TAB 2: LLM WORKLOAD SIZER -->
-        <div id="panel-size" role="tabpanel" aria-labelledby="tab-size" hidden>
-          <div class="panel-card">
-            <form id="size-form" class="sizer-form">
-              <label>
-                <span>Model</span>
-                <select id="size-model">
-                  <option value="llama-3-70b" selected>Llama-3 70B</option>
-                  <option value="llama-3-8b">Llama-3 8B</option>
-                  <option value="qwen-2.5-72b">Qwen-2.5 72B</option>
-                  <option value="deepseek-v3">DeepSeek-V3</option>
-                  <option value="mixtral-8x7b">Mixtral 8x7B</option>
-                </select>
-              </label>
-              <label>
-                <span>Precision</span>
-                <select id="size-dtype">
-                  <option value="fp8" selected>FP8</option>
-                  <option value="bf16">BF16</option>
-                  <option value="nvfp4">NVFP4</option>
-                </select>
-              </label>
-              <label>
-                <span>Concurrent Users</span>
-                <input id="size-users" type="number" min="1" max="512" value="8" />
-              </label>
-              <label>
-                <span>Context (Tokens)</span>
-                <input id="size-context" type="number" min="512" max="131072" step="512" value="8192" />
-              </label>
-              <label>
-                <span>Duration (Hours)</span>
-                <input id="size-hours" type="number" min="0.5" max="720" step="0.5" value="4" />
-              </label>
-              <button type="submit" class="btn-primary">Compare GPUs</button>
-            </form>
-            <div id="size-results" class="results-block" aria-live="polite"></div>
-          </div>
-        </div>
-
-        <!-- TAB 3: VARIANT DIFF & PR GATE -->
-        <div id="panel-diff" role="tabpanel" aria-labelledby="tab-diff" hidden>
-          <div class="panel-card">
-            <div class="controls-row">
-              <div class="inline-options">
-                <label>
-                  <span>Max Regression (%)</span>
-                  <input id="diff-max-reg" type="number" step="0.5" value="6.0" class="num-input" />
-                </label>
-                <label>
-                  <span>Fleet GPUs</span>
-                  <input id="diff-fleet" type="number" min="1" max="1024" value="8" class="num-input" />
-                </label>
-                <label class="checkbox-label">
-                  <input type="checkbox" id="diff-fail-oom" checked />
-                  <span>Fail on OOM</span>
-                </label>
-              </div>
-              <button type="button" id="btn-run-diff" class="btn-primary">Run PR Diff Gate</button>
-            </div>
-
-            <div class="diff-editors">
-              <div>
-                <label class="field-label" for="diff-before">Baseline (PR Base)</label>
-                <textarea id="diff-before" class="code-input" spellcheck="false" rows="12"></textarea>
-              </div>
-              <div>
-                <label class="field-label" for="diff-after">Candidate (PR Head)</label>
-                <textarea id="diff-after" class="code-input" spellcheck="false" rows="12"></textarea>
-              </div>
-            </div>
-            <div id="diff-results" class="results-block" aria-live="polite"></div>
-          </div>
-        </div>
-      </section>
-    </main>
-
-    <footer class="site-footer">
-      <div class="container footer-inner">
-        <span>gpudyno · Apache-2.0 Open Client · Empirically Calibrated on NVIDIA H200 SXM</span>
-        <span>
-          <a href="/docs/">Documentation</a> ·
-          <a href="/docs/#api-reference">OpenAPI 3.1</a> ·
-          <a href="https://github.com/Sudhendra/gpudyno" target="_blank" rel="noopener noreferrer">Source</a>
-        </span>
-      </div>
-    </footer>
-
-    <script src="./app.js" defer></script>
-  </body>
+    </div>
+    <figure>
+      <svg id="package" viewBox="0 0 460 308" role="img" aria-label="Isometric schematic of a GPU die and six HBM stacks on a package substrate"></svg>
+      <figcaption>FIG. 01 &nbsp; / &nbsp; H200 SXM &nbsp; · &nbsp; PACKAGE SCHEMATIC</figcaption>
+    </figure>
+  </section>
+<aside>
+<div class="line"><span class="kicker">Silicon telemetry</span><button id="motion" aria-label="Pause animation">Ⅱ</button></div>
+<button id="figure" aria-label="Switch between die map and roofline"><canvas width="640" height="512"></canvas></button>
+<div class="line"><strong id="chip">Hopper H200 SXM</strong><div class="switch"><button id="die" aria-pressed="true">Die</button><button id="roof" aria-pressed="false">Roofline</button></div></div>
+<section class="readings">
+<div class="line"><span class="kicker">Modeled load</span><span id="signal">Idle</span></div>
+<div class="meter"><span>SM waves</span><div></div><output></output></div>
+<div class="meter"><span id="memory">HBM3e</span><div></div><output></output></div>
+<div class="meter"><span>Tensor Cores</span><div></div><output></output></div>
+<details><summary>How to read this</summary><p>SM shows time-weighted wave efficiency. Memory and Tensor Core bars estimate the share of step time at the speed-of-light limit for memory-bound and matrix operations respectively. These proxies can overlap. Triton reports theoretical occupancy only.</p><p>The die is schematic. The roofline shows the lower of peak memory bandwidth times arithmetic intensity and sustained compute throughput. Bars show SOL efficiency for the three longest operators.</p></details>
+</section>
+<section class="specs"><div class="kicker">Hardware profile</div><dl id="spec"></dl></section>
+</aside>
+<main id="bench">
+<span class="skip" role="status" id="copied"></span>
+<div role="tablist" aria-label="Workbench">
+<button role="tab" id="t1" aria-controls="trace" aria-selected="true">Dry-Run &amp; SOL Oracle</button>
+<button role="tab" id="t2" aria-controls="size" aria-selected="false" tabindex="-1">Multi-GPU LLM Sizer</button>
+<button role="tab" id="t3" aria-controls="diff" aria-selected="false" tabindex="-1">Variant Diff &amp; PR Gate</button>
+</div>
+<form role="tabpanel" id="trace" aria-labelledby="t1">
+<div class="fields">
+<label>Preset<select id="preset"><option value="llama_fused">Llama-3 Block (Fused)</option><option value="llama_unfused">Unfused RMSNorm Trap</option><option value="buggy_shape">Shape Crash Bug</option><option value="triton_gemm">Hopper Triton GEMM</option></select></label>
+<label>GPU<select id="gpu"><option value="h200">H200 SXM</option><option value="h100">H100 SXM5</option><option value="a100">A100 80GB</option><option value="l40s">L40S 48GB</option></select></label>
+<label>Dtype<select id="dtype"><option value="bf16">BF16</option><option value="fp16">FP16</option><option value="fp8">FP8</option><option value="fp32">FP32</option></select></label>
+<label class="check"><input id="back" type="checkbox">Backward</label>
+</div>
+<div class="editor">
+<div class="line toolbar"><span id="filename"></span><button type="button" id="expand" aria-expanded="false" aria-label="Expand editor" title="Expand editor"><svg viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5M3 12v5h5m4 0h5v-5"/></svg></button></div>
+<div class="source"><pre aria-hidden="true" id="paint"></pre><textarea aria-label="Python source" id="code" spellcheck="false" wrap="off" required></textarea></div>
+</div>
+<div class="actions"><button class="run"><svg viewBox="0 0 20 20"><path fill="currentColor" stroke="none" d="M5 3v14l12-7z"/></svg><span id="runLabel">Run trace</span></button><span role="status"></span></div>
+<div class="results"></div>
+</form>
+<form role="tabpanel" id="size" aria-labelledby="t2" hidden>
+<div class="fields">
+<label>Model<select id="model"><option value="llama-3-70b">Llama-3 70B</option><option value="llama-3-8b">Llama-3 8B</option><option value="qwen-2.5-72b">Qwen-2.5 72B</option><option value="deepseek-v3">DeepSeek-V3</option><option value="mixtral-8x7b">Mixtral 8x7B</option></select></label>
+<label>Dtype<select id="precision"><option value="fp8">FP8</option><option value="bf16">BF16</option><option value="nvfp4">NVFP4</option></select></label>
+<label>Users<input id="users" type="number" min="1" max="512" value="8" required></label>
+<label>Context<input id="context" type="number" min="512" max="131072" step="512" value="8192" required></label>
+<label>Hours<input id="hours" type="number" min="0.5" max="720" step="0.5" value="4" required></label>
+</div>
+<div class="actions"><button class="run">Size workload</button><span role="status"></span></div><div class="results"></div>
+</form>
+<form role="tabpanel" id="diff" aria-labelledby="t3" hidden>
+<div class="pair"><label>Baseline · before<textarea id="before" required spellcheck="false" wrap="off"></textarea></label><label>Candidate · after<textarea id="after" required spellcheck="false" wrap="off"></textarea></label></div>
+<div class="fields"><label>Max regression (%)<input type="number" id="reg" step=".5" value="6" required></label><label>Fleet GPUs<input type="number" id="fleet" min="1" max="1024" value="8" required></label><label class="check"><input id="oom" type="checkbox" checked>Fail on OOM</label></div>
+<div class="actions"><button class="run">Compare variants</button><span role="status"></span></div><div class="results"></div>
+</form>
+<section class="validation" id="validation"><h2>Blind Bare-Metal H200 Validation</h2><p>Blind predictions against bare-metal measurements on a RunPod H200 SXM.</p>
+<details><summary>Mean absolute percentage error<i></i><code>5.03% MAPE</code></summary><p>Across 13 operators, median absolute percentage error was 3.74%. The 95% prediction intervals covered 84.6% of measurements.</p></details>
+<details><summary>Llama-3 8B block · fused RMSNorm<i></i><code>-0.9%</code></summary><p>The held-out block took 1,382.93 µs against a prediction of 1,370.93 µs.</p></details>
+<details><summary>Llama-3 8B block · unfused RMSNorm<i></i><code>-2.5%</code></summary><p>The measured step took 1,558.50 µs against a prediction of 1,520.05 µs.</p></details>
+<details><summary>Kendall rank correlation<i></i><code>τ = 0.974</code></summary><p>Kendall’s tau compares the predicted and measured latency rankings. A value of 1 indicates identical ordering.</p></details>
+<details><summary>HBM3e bandwidth<i></i><code>4.223 TB/s</code></summary><p>A 2 GiB streaming benchmark measured sustained bandwidth on the 700 W accelerator.</p></details>
+<a href="/docs/#architecture">Architecture &amp; accuracy ↗</a>
+</section>
+</main>
+</div>
+</body>
 </html>

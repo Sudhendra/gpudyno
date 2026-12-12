@@ -2,6 +2,8 @@
 
 Zero-GPU NVIDIA H200 SXM performance oracle, AI-agent Speed-of-Light (SOL) pruner, GitHub Actions CI regression gate, MCP server, and bare-metal cloud GPU hardware certifier.
 
+**Live Workbench:** [gpudyno.dev](https://gpudyno.dev) | **Scalar Docs & API:** [gpudyno.dev/docs](https://gpudyno.dev/docs/) | **License:** Apache-2.0
+
 ![gpudyno Closed-Loop Architecture](docs/assets/architecture.svg)
 
 ---

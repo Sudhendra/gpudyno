@@ -48,9 +48,9 @@ trace = ["torch>=2.4"]
 dev = ["pytest>=8", "build>=1.2", "twine>=5.0"]
 
 [project.urls]
-Homepage = "https://github.com/Sudhendra/gpudyno"
+Homepage = "https://gpudyno.dev"
 Repository = "https://github.com/Sudhendra/gpudyno"
-Documentation = "https://github.com/Sudhendra/gpudyno/tree/main/docs"
+Documentation = "https://gpudyno.dev/docs/"
 Issues = "https://github.com/Sudhendra/gpudyno/issues"
 
 [project.scripts]

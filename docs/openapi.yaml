@@ -22,6 +22,8 @@ info:
     url: https://github.com/Sudhendra/gpudyno
 
 servers:
+  - url: https://gpudyno.dev
+    description: Production gpudyno API (gpudyno.dev)
   - url: http://127.0.0.1:8787
     description: Local gpudyno API server (`gpudyno api`)
 
