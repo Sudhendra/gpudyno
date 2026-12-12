@@ -160,6 +160,36 @@ def test_mcp_all_tools_and_stdout_isolation():
         assert "<!-- gpudyno-pr-gate -->" in diff_sc["markdown"]
 
 
+def test_mcp_registry_annotations_output_schemas_and_manifests():
+    """Verify Glama / Smithery / Official MCP Registry readiness (annotations + outputSchema + manifests)."""
+    assert len(TOOL_DEFINITIONS) == 8
+    for tool in TOOL_DEFINITIONS:
+        assert tool.get("title"), f"Missing title on {tool['name']}"
+        ann = tool.get("annotations")
+        assert isinstance(ann, dict), f"Missing annotations on {tool['name']}"
+        assert ann["readOnlyHint"] is True
+        assert ann["destructiveHint"] is False
+        assert ann["idempotentHint"] is True
+        assert ann["openWorldHint"] is False
+        out_schema = tool.get("outputSchema")
+        assert isinstance(out_schema, dict) and out_schema.get("type") == "object"
+        assert out_schema.get("required"), f"Missing required fields in outputSchema for {tool['name']}"
+
+    # Keep total MCP tool declaration footprint compact (< 14 KB / ~3,500 tokens)
+    assert len(json.dumps(TOOL_DEFINITIONS)) < 14000
+
+    glama = json.loads(Path("glama.json").read_text(encoding="utf-8"))
+    assert "Sudhendra" in glama["maintainers"]
+
+    server_manifest = json.loads(Path("server.json").read_text(encoding="utf-8"))
+    assert server_manifest["name"] == "io.github.Sudhendra/gpudyno"
+    assert server_manifest["packages"][0]["identifier"] == "gpudyno"
+
+    dockerfile_mcp = Path("Dockerfile.mcp").read_text(encoding="utf-8")
+    assert 'ENTRYPOINT ["gpudyno", "mcp"]' in dockerfile_mcp
+    assert "--no-deps" not in dockerfile_mcp
+
+
 def test_mcp_real_subprocess_stdio():
     """Verify spawning `python3 -m gpudyno mcp` over real OS pipes works cleanly,
     including PyTorch FakeTensor tracing + noisy user print() without corrupting stdout."""

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.Sudhendra/gpudyno",
+  "description": "Zero-GPU NVIDIA H200 SXM performance oracle, Speed-of-Light (SOL) pruner, VRAM/OOM dry-run tracer, compiler-IR kernel ranker, and cloud GPU certifier.",
+  "repository": {
+    "url": "https://github.com/Sudhendra/gpudyno",
+    "source": "github"
+  },
+  "version": "0.2.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "gpudyno",
+      "version": "0.2.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

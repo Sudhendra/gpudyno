@@ -314,14 +314,26 @@ def _tool_certify_receipt(args: dict[str, Any]) -> dict[str, Any]:
     return certify_receipt(p)
 
 
+def _ro_annotations(title: str) -> dict[str, Any]:
+    return {
+        "title": title,
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dryrun_script",
+        "title": "Zero-GPU Dry-Run",
         "description": (
             "Zero-GPU CPU dry-run of a PyTorch/Triton/CUDA file or inline code snippet on H200 SXM. "
             "Catches shape/dtype crashes, computes exact VRAM breakdown and OOM risk, predicts step latency "
             "with 95% confidence intervals, and detects unfused elementwise chains."
         ),
+        "annotations": _ro_annotations("Zero-GPU PyTorch/Triton/CUDA Dry-Run"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -341,14 +353,31 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "ast_only": {"type": "boolean", "default": False},
             },
         },
+        "outputSchema": {
+            "type": "object",
+            "required": ["status", "trace_mode", "total_us", "vram_gb", "fits_h200_141gb", "primary_bottleneck"],
+            "properties": {
+                "status": {"type": "string", "enum": ["OK", "OOM", "CRASH_DETECTED"]},
+                "trace_mode": {"type": "string"},
+                "total_us": {"type": "number"},
+                "ci_95_us": {"type": "array", "items": {"type": "number"}},
+                "vram_gb": {"type": "number"},
+                "fits_h200_141gb": {"type": "boolean"},
+                "fits_h100_80gb": {"type": "boolean"},
+                "primary_bottleneck": {"type": "string"},
+                "fusion_opportunities": {"type": "array", "items": {"type": "object"}},
+            },
+        },
     },
     {
         "name": "sol_headroom",
+        "title": "Speed-of-Light Headroom Oracle",
         "description": (
             "Compute Speed-of-Light (SOL) hardware headroom and a stop_optimizing budget decision for a PyTorch "
             "or CUDA workload. Tells AI coding agents whether further kernel tuning has real headroom or whether "
             "the workload is already near H200 physical limits."
         ),
+        "annotations": _ro_annotations("Speed-of-Light (SOL) Optimization Budget"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -366,13 +395,28 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "stop_threshold_pct": {"type": "number", "default": 85.0},
             },
         },
+        "outputSchema": {
+            "type": "object",
+            "required": ["status", "overall_sol_pct", "stop_optimizing", "optimization_priority", "agent_guidance"],
+            "properties": {
+                "status": {"type": "string"},
+                "overall_sol_pct": {"type": "number"},
+                "max_recoverable_us": {"type": "number"},
+                "fusion_recoverable_us": {"type": "number"},
+                "stop_optimizing": {"type": "boolean"},
+                "optimization_priority": {"type": "string", "enum": ["HIGH", "MEDIUM", "LOW", "STOP"]},
+                "agent_guidance": {"type": "string"},
+            },
+        },
     },
     {
         "name": "diff_variants",
+        "title": "Noise-Aware Variant Diff",
         "description": (
             "Compare baseline vs candidate implementations (files or inline code) on CPU with H200 6% hardware "
             "noise-floor abstention, peak VRAM/OOM diff, fusion chain diff, fleet $/month impact, and optional CI gate checks."
         ),
+        "annotations": _ro_annotations("Baseline vs Candidate GPU Diff"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -394,13 +438,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "include_markdown": {"type": "boolean", "default": False},
             },
         },
+        "outputSchema": {
+            "type": "object",
+            "required": ["verdict", "delta_pct", "speedup", "within_noise_floor", "vram_delta_gb", "gate"],
+            "properties": {
+                "verdict": {"type": "string"},
+                "delta_us": {"type": "number"},
+                "delta_pct": {"type": "number"},
+                "speedup": {"type": "number"},
+                "within_noise_floor": {"type": "boolean"},
+                "vram_delta_gb": {"type": "number"},
+                "oom_regression": {"type": "boolean"},
+                "gate": {"type": "object"},
+            },
+        },
     },
     {
         "name": "rank_kernels",
+        "title": "Hopper SM90A Kernel Ranker",
         "description": (
             "Rank 2+ CUDA, PTX, or Triton kernel candidates for the same shape using Hopper SM90A compiler-IR "
             "features (ptxas registers/spills/SMEM, occupancy, WGMMA/TMA, Triton tile configs) with honest abstention."
         ),
+        "annotations": _ro_annotations("Compiler-IR Same-Shape Kernel Ranker"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -421,13 +481,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
             },
         },
+        "outputSchema": {
+            "type": "object",
+            "required": ["gpu", "noise_floor_pct", "ranked"],
+            "properties": {
+                "gpu": {"type": "string"},
+                "noise_floor_pct": {"type": "number"},
+                "ranked": {"type": "array", "items": {"type": "object"}},
+            },
+        },
     },
     {
         "name": "analyze_kernel",
+        "title": "Kernel Compiler-IR Analyzer",
         "description": (
             "Extract Hopper SM90A compiler-IR & microarchitectural features (ptxas registers/spills/SMEM, "
             "occupancy, WGMMA vs legacy MMA, TMA, Triton autotune tile configs, hazards) for a single kernel."
         ),
+        "annotations": _ro_annotations("Hopper SM90A Kernel IR Analyzer"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -439,13 +510,27 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
             },
         },
+        "outputSchema": {
+            "type": "object",
+            "required": ["kind", "analysis_mode", "ir_score", "resources", "instructions"],
+            "properties": {
+                "kind": {"type": "string"},
+                "analysis_mode": {"type": "string"},
+                "ir_score": {"type": "number"},
+                "resources": {"type": "object"},
+                "instructions": {"type": "object"},
+                "hazards": {"type": "array", "items": {"type": "string"}},
+            },
+        },
     },
     {
         "name": "predict_op",
+        "title": "GPU Operator Predictor",
         "description": (
             "Simulate a single GPU operator (gemm, attention, moe, elementwise, allreduce) on calibrated "
             "H200/H100/A100/L40S physics models with 95% confidence intervals and bottleneck breakdown."
         ),
+        "annotations": _ro_annotations("Calibrated GPU Operator Simulator"),
         "inputSchema": {
             "type": "object",
             "required": ["op"],
@@ -481,13 +566,26 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "node_class": {"type": "string", "enum": ["normal", "slow"]},
             },
         },
+        "outputSchema": {
+            "type": "object",
+            "required": ["op_name", "predicted_us", "sol_us", "bottleneck"],
+            "properties": {
+                "op_name": {"type": "string"},
+                "predicted_us": {"type": "number"},
+                "ci_95_us": {"type": "array", "items": {"type": "number"}},
+                "sol_us": {"type": "number"},
+                "bottleneck": {"type": "string"},
+            },
+        },
     },
     {
         "name": "size_workload",
+        "title": "Multi-GPU LLM Sizer",
         "description": (
             "Compare H200, H100, A100, and L40S configurations for an LLM serving workload (VRAM fit, "
             "KV-cache budget, TTFT, tok/s/user, hourly cost, and $/1M tokens)."
         ),
+        "annotations": _ro_annotations("Multi-GPU LLM Workload Sizing"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -499,19 +597,41 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "params_b": {"type": "number"},
             },
         },
+        "outputSchema": {
+            "type": "object",
+            "required": ["memory_gb", "options", "recommended", "verdict"],
+            "properties": {
+                "memory_gb": {"type": "object"},
+                "options": {"type": "array", "items": {"type": "object"}},
+                "recommended": {"type": "string"},
+                "verdict": {"type": "string"},
+            },
+        },
     },
     {
         "name": "certify_receipt",
+        "title": "Cloud GPU Hardware Certifier",
         "description": (
             "Verify a bare-metal verify_h200.py JSON receipt: checks SHA-256 integrity, HBM3e bandwidth, "
             "thermal soak droop, ECC SBE/DBE deltas, PCIe/Disk I/O, and scores simulator accuracy (MAPE/tau)."
         ),
+        "annotations": _ro_annotations("Bare-Metal GPU Receipt Certifier"),
         "inputSchema": {
             "type": "object",
             "required": ["receipt_path"],
             "properties": {
                 "receipt_path": {"type": "string"},
                 "include_sim_comparison": {"type": "boolean", "default": True},
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "required": ["verdict", "node_class"],
+            "properties": {
+                "verdict": {"type": "string", "enum": ["PASS", "DEGRADED", "LEMON"]},
+                "node_class": {"type": "string"},
+                "mape_pct": {"type": "number"},
+                "kendall_tau": {"type": "number"},
             },
         },
     },
