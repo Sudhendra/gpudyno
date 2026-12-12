@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a failing PyTorch/Triton/CUDA trace, wrong prediction, or CLI/MCP/API bug.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for helping harden gpudyno. Minimal reproducer snippets get fixed fastest.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where did this happen?
+      options:
+        - Web Workbench (gpudyno.dev)
+        - CLI (gpudyno dryrun / sol / diff / size / rank)
+        - Remote MCP (https://gpudyno.dev/mcp)
+        - Local MCP (gpudyno mcp / uvx gpudyno mcp)
+        - GitHub Actions PR Gate (Sudhendra/gpudyno)
+        - Cloud Hardware Certifier (verify_h200.py / gpudyno certify)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal PyTorch / Triton / CUDA snippet
+      description: Paste the code that triggered the bug (or broke the tracer).
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: Paste the exact error message, unexpected latency/VRAM number, or JSON output.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g., gpudyno 0.2.2, Python 3.12, PyTorch 2.15.0+cpu, macOS/Linux (or gpudyno.dev)"
+    validations:
+      required: false

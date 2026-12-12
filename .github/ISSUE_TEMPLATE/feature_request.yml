@@ -1,0 +1,29 @@
+name: Feature or GPU Calibration Request
+description: Request support for a new GPU SKU, operator, calibration receipt, or CLI/MCP feature.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request Type
+      options:
+        - New GPU SKU calibration (H100 / B200 / A100 / L40S / MI300X / other)
+        - PyTorch / Triton / CUDA op support
+        - CLI / MCP / GitHub Action improvement
+        - Cloud hardware certifier check
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What do you need and why?
+      description: Describe the workload, GPU target, or workflow you want gpudyno to handle.
+    validations:
+      required: true
+  - type: textarea
+    id: receipt
+    attributes:
+      label: Optional bare-metal measurements or receipt
+      description: If you ran verify_h200.py or have real wall-clock timings to compare against, paste them here.
+    validations:
+      required: false

@@ -213,26 +213,30 @@ runs:
           const { owner, repo } = context.repo;
           const issue_number = context.issue.number;
 
-          const comments = await github.paginate(github.rest.issues.listComments, {
-            owner,
-            repo,
-            issue_number,
-          });
-          const existing = comments.find((c) => c.body && c.body.includes(marker));
-          if (existing) {
-            await github.rest.issues.updateComment({
-              owner,
-              repo,
-              comment_id: existing.id,
-              body,
-            });
-          } else {
-            await github.rest.issues.createComment({
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
               issue_number,
-              body,
             });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+          } catch (err) {
+            core.warning(`Could not post sticky PR comment (common on external fork PRs with read-only token): ${err.message}`);
           }
 
     - name: Enforce gate exit code

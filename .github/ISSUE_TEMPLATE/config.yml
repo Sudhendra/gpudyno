@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Live Workbench (gpudyno.dev)
+    url: https://gpudyno.dev
+    about: Test PyTorch and Triton snippets directly in your browser with zero install.
+  - name: Scalar Docs & OpenAPI Reference
+    url: https://gpudyno.dev/docs/
+    about: Read guides and test REST API endpoints interactively.
