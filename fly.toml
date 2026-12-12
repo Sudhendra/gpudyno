@@ -1,6 +1,6 @@
 # Fly.io production deployment config for gpudyno.dev (Web Playground + Scalar Docs + REST API)
 app = "gpudyno"
-primary_region = "ord"
+primary_region = "iad"
 
 [build]
   dockerfile = "Dockerfile"
