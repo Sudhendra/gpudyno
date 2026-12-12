@@ -182,3 +182,5 @@ pytest -v
 ## License
 
 The `gpudyno` client, CLI, `FakeTensor` tracer, MCP server, GitHub Action, web workbench, and hardware certifier probe are licensed under **Apache-2.0** (see [`LICENSE`](LICENSE)). Continuously updated multi-GPU calibration packs and hosted team services are offered separately.
+
+<!-- mcp-name: io.github.Sudhendra/gpudyno -->
