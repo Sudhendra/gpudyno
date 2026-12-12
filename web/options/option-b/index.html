@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>gpudyno · Performance workbench</title>
+<link rel="stylesheet" href="styles.css">
+<script defer src="app.js"></script>
+</head>
+<body>
+<header><div class="wrap row">
+<h1><svg viewBox="0 0 36 28" aria-hidden="true"><path fill="currentColor" d="M0 26 7 11h7L7 26zm10 0L20 5h7L17 26zm10 0L32 1h4v7l-9 18z"/></svg>gpudyno</h1>
+<span id="arch">sm_90a</span><span id="health">Checking</span>
+<div class="row tools">
+<button data-copy="uvx gpudyno dryrun model.py">CLI</button>
+<button data-copy="claude mcp add gpudyno -- gpudyno mcp">MCP</button>
+<a href="/docs/">Docs <span aria-hidden="true">↗</span></a>
+<button id="theme" aria-label="Toggle color theme" title="Toggle color theme"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path fill="currentColor" d="M12 3.5a8.5 8.5 0 0 1 0 17Z"/></svg></button>
+</div></div></header>
+<main class="wrap">
+<section class="ribbon" aria-label="Calibration benchmarks">
+<div><span>Blind MAPE</span><strong>5.03%</strong><svg viewBox="0 0 96 34"><path d="M1 25h94M1 10h94"/><path d="m1 22 7 -6 7 4 7 -13 7 14 7 -6 7 10 7 -7 7 3 7 -13 7 9 7 -4 7 5 9 -4"/></svg></div>
+<div><span>Llama-3 block</span><strong>-0.9%</strong><svg viewBox="0 0 96 34"><path d="M1 17h94"/><path d="M1 5 9 28 17 10 25 23 33 13 41 21 49 14 57 20 65 15 73 19 81 16 94 18"/></svg></div>
+<div><span>CPU trace</span><strong>&lt;50<span> ms</span></strong><svg viewBox="0 0 96 34"><path d="M1 8h94"/><path d="M1 27h11V7h5v20h19V7h5v20h19V7h5v20h19V7h5v20h6"/></svg></div>
+<div><span>Noise-floor abstention</span><strong>6%</strong><svg viewBox="0 0 96 34"><path d="M1 7h94M1 27h94"/><path d="M1 17l5 -4 4 6 5 -4 4 6 5 -10 4 9 5 -3 4 2 5 -5 4 9 5 -11 4 8 5 -6 4 3 5 3 4 -8 5 8 4 -4 5 3 5 -4"/></svg></div>
+</section>
+<div class="switcher row">
+<nav aria-label="Workbench modes">
+<button aria-pressed="true" aria-controls="trace"><svg viewBox="0 0 24 24"><path d="M1 12h6l3-9 4 18 3-9h6"/></svg>Dry-Run &amp; SOL</button>
+<button aria-pressed="false" aria-controls="size"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>GPU Sizing</button>
+<button aria-pressed="false" aria-controls="diff"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 8v8m12 0V9q0-4-4-4h-3m3-3-3 3 3 3"/></svg>PR Diff &amp; CI</button>
+</nav>
+<span id="spec"></span></div>
+<section class="bench" id="trace">
+<article>
+<div class="row head"><h2><span class="symbol">&lt;/&gt;</span> Workload</h2>
+<button class="primary" id="run"><svg viewBox="0 0 16 16"><path fill="currentColor" d="M4 2v12l9-6z"/></svg>Run trace <kbd>⌘ ↵</kbd></button></div>
+<div class="controls">
+<label>Preset<select id="preset"><option value="llama_fused">Llama-3 block (fused)</option><option value="llama_unfused">Llama-3 block (unfused)</option><option value="buggy_shape">Buggy shape</option><option value="triton_gemm">Triton GEMM</option></select></label>
+<div class="row config">
+<label>GPU<select id="gpu"><option value="h200">H200 SXM</option><option value="h100">H100 SXM5</option><option value="a100">A100 80GB</option><option value="l40s">L40S 48GB</option></select></label>
+<label>Dtype<select id="dtype"><option>BF16</option><option>FP16</option><option>FP8</option><option>FP32</option></select></label>
+<label>Backward<input type="checkbox" role="switch" id="backward" title="Backward + AdamW"></label>
+</div></div>
+<div class="row file"><span id="filename"></span><button id="reset" title="Restore preset" aria-label="Restore preset"><svg viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8 8 0 1 1 1 7"/></svg></button><button id="copyCode" aria-label="Copy code" title="Copy code"></button></div>
+<div class="editor"><pre id="lines" aria-hidden="true"></pre><pre id="highlight" aria-hidden="true"></pre><textarea aria-label="Python source" id="code" spellcheck="false" wrap="off"></textarea></div>
+<div class="row foot"><span id="cursor"></span><span>Python · UTF-8</span></div>
+</article>
+<article>
+<div class="row head"><h2><svg viewBox="0 0 24 24"><path d="M3 19V5m4 2h12M7 12h8m-8 5h15" stroke-width="2.5"/></svg>Trace results</h2><span id="timing" role="status"></span><button id="export" title="Download trace JSON" aria-label="Download trace JSON" disabled><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg></button></div>
+<div id="report"></div>
+</article>
+</section>
+<section class="bench" id="size" hidden>
+<article><div class="head row"><h2>Serving workload</h2></div>
+<form class="controls" id="sizer">
+<label>Model<select id="model"><option value="llama-3-70b">Llama-3 70B</option><option value="llama-3-8b">Llama-3 8B</option><option value="qwen-2.5-72b">Qwen-2.5 72B</option><option value="deepseek-v3">DeepSeek-V3</option><option value="mixtral-8x7b">Mixtral 8x7B</option></select></label>
+<label>Precision<select id="precision"><option>FP8</option><option>BF16</option><option>NVFP4</option></select></label>
+<label>Concurrent users<input id="users" type="number" min="1" max="512" value="8" required></label>
+<label>Context length<input id="context" type="number" min="512" max="131072" step="512" value="8192" required></label>
+<label>Hours<input id="hours" type="number" min="0.5" max="720" step="0.5" value="4" required></label>
+<button class="primary">Compare GPUs</button>
+</form></article>
+<article><div class="head row"><h2>Multi-GPU sizing matrix</h2></div><div id="matrix" aria-live="polite"></div></article>
+</section>
+<section id="diff" hidden>
+<article>
+<div class="head row"><h2>PR Diff &amp; CI Gate</h2><button class="primary" form="gate">Run gate</button></div>
+<form class="row controls" id="gate">
+<label>Max regression (%)<input id="limit" type="number" min="0" step=".1" value="6" required></label>
+<label>Fleet GPUs<input id="fleet" type="number" min="1" max="1024" value="8" required></label>
+<label>Fail on OOM<input type="checkbox" role="switch" id="oom" checked></label>
+</form>
+<div class="pair"><label>Baseline · baseline.py<textarea id="before" spellcheck="false" wrap="off"></textarea></label><label>Candidate · candidate.py<textarea id="after" spellcheck="false" wrap="off"></textarea></label></div>
+<div id="comparison" aria-live="polite"></div>
+</article>
+<div class="pair"><article><div class="head row"><h2>Sticky PR comment</h2><button id="copyPR">Copy</button></div><pre id="comment">Run the gate to preview the comment.</pre></article>
+<article><div class="head row"><h2>GitHub Actions</h2><button id="copyYaml">Copy YAML</button></div><pre id="yaml"></pre></article></div>
+</section>
+</main>
+</body></html>

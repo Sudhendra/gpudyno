@@ -70,6 +70,8 @@ def resolve_static_asset(url_path: str, root_dir: Path | None = None) -> tuple[P
         target_dir = (base / "web").resolve()
         rel = "index.html" if clean in ("", "/") else clean.lstrip("/")
         candidate = (target_dir / rel).resolve()
+        if candidate.is_dir():
+            candidate = (candidate / "index.html").resolve()
 
     if not candidate.is_relative_to(target_dir) or not candidate.is_file():
         return None
