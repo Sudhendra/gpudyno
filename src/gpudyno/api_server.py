@@ -9,7 +9,9 @@ can execute live H200 simulations directly inside Scalar Docs or the browser pla
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import mimetypes
 import sys
@@ -24,17 +26,21 @@ from urllib.parse import urlparse
 
 from . import __version__
 from .advisor import MODEL_CATALOG
+from .calibration_packs import list_calibration_packs
 from .hardware import DEFAULT_HOURLY_RATES, SPECS
+from .tracer import TRACE_LOCK
 from .mcp_server import (
     DEFAULT_PROTOCOL_VERSION,
     JSONRPC_PARSE_ERROR,
     GpudynoMCPServer,
+    _tool_advise_workload,
     _tool_analyze_kernel,
     _tool_certify_receipt,
     _tool_diff_variants,
     _tool_dryrun_script,
     _tool_predict_op,
     _tool_rank_kernels,
+    _tool_serve_sla,
     _tool_size_workload,
     _tool_sol_headroom,
 )
@@ -45,6 +51,8 @@ POST_ROUTES = {
     "/v1/dryrun": _tool_dryrun_script,
     "/v1/sol": _tool_sol_headroom,
     "/v1/diff": _tool_diff_variants,
+    "/v1/advise": _tool_advise_workload,
+    "/v1/serve": _tool_serve_sla,
     "/v1/rank": _tool_rank_kernels,
     "/v1/kernel/analyze": _tool_analyze_kernel,
     "/v1/predict": _tool_predict_op,
@@ -129,7 +137,12 @@ def _emit_telemetry(event: dict[str, Any]) -> None:
         pass
 
 
-def dispatch_http_request(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+def dispatch_http_request(
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    allow_local_paths: bool = True,
+) -> tuple[int, dict[str, Any]]:
     """Pure HTTP JSON router testable without opening a socket."""
     clean_path = urlparse(path).path.rstrip("/") or "/"
     method_up = method.upper()
@@ -143,6 +156,7 @@ def dispatch_http_request(method: str, path: str, body: dict[str, Any] | None = 
                     k: {
                         "name": s.name,
                         "arch": s.arch,
+                        "calibration_status": s.calibration_status,
                         "sm_count": s.sm_count,
                         "hbm_capacity_gb": s.hbm_capacity_gb,
                         "hbm_peak_tb_s": s.hbm_peak_tb_s,
@@ -158,14 +172,32 @@ def dispatch_http_request(method: str, path: str, body: dict[str, Any] | None = 
             from dataclasses import asdict
 
             return HTTPStatus.OK, {"models": {k: asdict(v) for k, v in MODEL_CATALOG.items()}}
+        if clean_path == "/v1/packs":
+            return HTTPStatus.OK, {"packs": [p.to_dict() for p in list_calibration_packs()]}
         return HTTPStatus.NOT_FOUND, {"error": "NotFound", "message": f"Unknown GET endpoint: {clean_path}"}
 
     if method_up == "POST":
         handler = POST_ROUTES.get(clean_path)
         if handler is None:
             return HTTPStatus.NOT_FOUND, {"error": "NotFound", "message": f"Unknown POST endpoint: {clean_path}"}
+        req_body = body or {}
+        if not allow_local_paths:
+            path_keys = ("file_path", "before_path", "after_path", "receipt_path")
+            bad_keys = [k for k in path_keys if req_body.get(k)]
+            if clean_path == "/v1/rank" and isinstance(req_body.get("candidates"), list):
+                if any(isinstance(c, dict) and c.get("file_path") for c in req_body["candidates"]):
+                    bad_keys.append("candidates[].file_path")
+            if bad_keys:
+                return HTTPStatus.BAD_REQUEST, {
+                    "error": "RemotePathNotAllowed",
+                    "message": (
+                        f"Public HTTP API does not read server filesystem paths ({', '.join(bad_keys)}). "
+                        "Pass inline 'code', 'before_code'/'after_code', 'candidates', or 'receipt' instead."
+                    ),
+                }
         try:
-            res = handler(body or {})
+            with TRACE_LOCK, contextlib.redirect_stdout(io.StringIO()):
+                res = handler(req_body)
             return HTTPStatus.OK, res
         except (ValueError, KeyError, FileNotFoundError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": type(exc).__name__, "message": str(exc)}
@@ -189,6 +221,7 @@ def dispatch_http_request(method: str, path: str, body: dict[str, Any] | None = 
 class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
     static_root: Path | None = None
     serve_static: bool = True
+    allow_local_paths: bool = True
 
     def _send_json(
         self,
@@ -343,7 +376,9 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "InvalidJSON", "message": str(exc)})
             return
-        status, payload = dispatch_http_request("POST", self.path, body)
+        status, payload = dispatch_http_request(
+            "POST", self.path, body, allow_local_paths=self.allow_local_paths
+        )
         ev: dict[str, Any] = {
             "method": "POST",
             "path": clean,
@@ -378,10 +413,14 @@ def create_http_server(
     port: int = 8787,
     static_root: Path | None = None,
     serve_static: bool = True,
+    allow_local_paths: bool | None = None,
 ) -> ThreadingHTTPServer:
     class _BoundHandler(_GpudynoHTTPHandler):
         pass
 
     _BoundHandler.static_root = static_root
     _BoundHandler.serve_static = serve_static
+    _BoundHandler.allow_local_paths = (
+        host in ("127.0.0.1", "localhost", "::1") if allow_local_paths is None else allow_local_paths
+    )
     return ThreadingHTTPServer((host, port), _BoundHandler)

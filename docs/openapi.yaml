@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: gpudyno API
-  version: 0.2.0
+  version: 0.3.0
   summary: Predict GPU latency, VRAM, Speed-of-Light headroom, PR regressions, kernel occupancy, and cloud GPU health without a GPU.
   description: |
     `gpudyno` predicts NVIDIA H200 SXM latency, VRAM usage, OOM risk, Speed-of-Light (SOL) headroom, and cloud GPU health directly from PyTorch, Triton, and CUDA/PTX code on your CPU.
@@ -399,9 +399,9 @@ paths:
           application/json:
             schema:
               type: object
-              required: [receipt_path]
               properties:
                 receipt_path: { type: string, example: data/real_h200_runpod.json }
+                receipt: { type: object, description: Inline JSON receipt object }
                 include_sim_comparison: { type: boolean, default: true }
       responses:
         "200":
@@ -412,6 +412,86 @@ paths:
                 type: object
         "400":
           $ref: "#/components/responses/BadRequest"
+
+  /v1/advise:
+    post:
+      tags: [Sizing & Catalog]
+      summary: Cross-GPU cost and latency Pareto advisor for any PyTorch/Triton/CUDA script
+      operationId: adviseWorkload
+      description: Traces a script on CPU and compares VRAM fit, step latency, SOL efficiency, hourly rate, $/1M steps, and Pareto optimality across B200, H200, H100, A100, and L40S.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code: { type: string }
+                filename: { type: string, default: model.py }
+                dtype: { type: string, default: bf16 }
+                gpus:
+                  type: array
+                  items: { type: string, enum: [b200, h200, h100, a100, l40s] }
+                backward: { type: boolean, default: false }
+                optimize: { type: string, enum: [cost, latency], default: cost }
+                max_latency_ms: { type: number }
+                max_hourly_usd: { type: number }
+      responses:
+        "200":
+          description: Cross-GPU Pareto comparison and recommendation.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/serve:
+    post:
+      tags: [Sizing & Catalog]
+      summary: Continuous-batching vLLM/SGLang serving SLA simulator
+      operationId: serveSla
+      description: Models PagedAttention KV-cache OOM cliff, TTFT, TPOT, tok/s/user, and $/1M output tokens across concurrency sweeps for any LLM and NVIDIA GPU SKU.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model: { type: string, default: llama-3-70b }
+                gpu: { type: string, enum: [b200, h200, h100, a100, l40s], default: h200 }
+                tp: { type: integer, default: 1 }
+                dtype: { type: string }
+                kv_dtype: { type: string, default: fp8 }
+                prompt_len: { type: integer, default: 4096 }
+                output_len: { type: integer, default: 512 }
+                engine: { type: string, enum: [vllm, sglang], default: vllm }
+                max_ttft_ms: { type: number, default: 1000.0 }
+                max_tpot_ms: { type: number, default: 50.0 }
+      responses:
+        "200":
+          description: Continuous-batching SLA sweep and KV-cache cliff analysis.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/packs:
+    get:
+      tags: [Sizing & Catalog]
+      summary: List stack-versioned GPU calibration packs
+      operationId: listCalibrationPacks
+      description: Returns validation provenance (bare-metal blind-validated vs analytical), MAPE, Kendall tau, and PyTorch/CUDA versions for every supported GPU SKU.
+      responses:
+        "200":
+          description: List of stack-versioned calibration packs.
+          content:
+            application/json:
+              schema:
+                type: object
 
 components:
   responses:

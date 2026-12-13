@@ -8,7 +8,7 @@ Implements the official MCP JSON-RPC 2.0 stdio transport (protocol 2024-11-05 an
 - Supports BOTH file paths (`file_path`) AND inline source snippets (`code` + `filename`)
   so AI coding agents (Claude Code, Cursor, Codex, RL kernel loops) can evaluate
   candidate optimizations in <50 ms without cluttering the repo.
-- Exposes 8 tools and 2 read-only resources with full JSON Schema validation.
+- Exposes 10 tools and 3 read-only resources with full JSON Schema validation.
 """
 
 from __future__ import annotations
@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from . import __version__
+from .advise import DEFAULT_ADVISE_GPUS, advise_file
 from .advisor import MODEL_CATALOG, evaluate_workload_sizing
+from .calibration_packs import list_calibration_packs
 from .analytical import (
     simulate_allreduce,
     simulate_attention,
@@ -37,7 +39,9 @@ from .dryrun import dryrun_file
 from .hardware import DEFAULT_HOURLY_RATES, H200_SXM, SPECS
 from .ir_features import extract_kernel_ir_features
 from .ranker import rank_source_files
+from .serving_sim import simulate_llm_serving_sla
 from .sol import sol_headroom_file
+from .tracer import TRACE_LOCK
 from .verifier import certify_receipt, compare_against_receipt
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -302,6 +306,47 @@ def _tool_size_workload(args: dict[str, Any]) -> dict[str, Any]:
     return rep.to_dict()
 
 
+def _tool_advise_workload(args: dict[str, Any]) -> dict[str, Any]:
+    gpus_raw = args.get("gpus")
+    gpus = tuple(gpus_raw) if isinstance(gpus_raw, list) and gpus_raw else DEFAULT_ADVISE_GPUS
+    with _materialize_source(args.get("file_path"), args.get("code"), args.get("filename", "model.py")) as p:
+        rep = advise_file(
+            p,
+            dtype=str(args.get("dtype", "bf16")),
+            gpus=gpus,
+            steps=int(args.get("steps", 1000)),
+            backward=bool(args.get("backward", False)),
+            batch=args.get("batch"),
+            seq=args.get("seq"),
+            entry=args.get("entry"),
+            ast_only=bool(args.get("ast_only", False)),
+            optimize=str(args.get("optimize", "cost")),
+            max_latency_ms=args.get("max_latency_ms"),
+            max_hourly_usd=args.get("max_hourly_usd"),
+            hourly_rates=args.get("hourly_rates"),
+        )
+    return rep.to_dict()
+
+
+def _tool_serve_sla(args: dict[str, Any]) -> dict[str, Any]:
+    conc = args.get("concurrencies")
+    rep = simulate_llm_serving_sla(
+        model_name=str(args.get("model", "llama-3-70b")),
+        gpu_key=str(args.get("gpu", "h200")),
+        tp=int(args.get("tp", 1)),
+        dtype=args.get("dtype"),
+        kv_dtype=str(args.get("kv_dtype", "fp8")),
+        prompt_len=int(args.get("prompt_len", 4096)),
+        output_len=int(args.get("output_len", 512)),
+        engine=str(args.get("engine", "vllm")),
+        concurrencies=tuple(int(x) for x in conc) if isinstance(conc, list) and conc else (1, 4, 8, 16, 32, 64, 128),
+        max_ttft_ms=args.get("max_ttft_ms", 1000.0),
+        max_tpot_ms=args.get("max_tpot_ms", 50.0),
+        params_b=args.get("params_b"),
+    )
+    return rep.to_dict()
+
+
 def _tool_certify_receipt(args: dict[str, Any]) -> dict[str, Any]:
     inline_receipt = args.get("receipt")
     if inline_receipt is not None:
@@ -356,7 +401,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "code": {"type": "string", "description": "Inline Python/CUDA/PTX code snippet (alternative to file_path)."},
                 "filename": {"type": "string", "description": "Filename extension hint for inline code (default: model.py)."},
                 "dtype": {"type": "string", "enum": ["bf16", "fp16", "fp8", "fp32"], "default": "bf16"},
-                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
                 "batch": {"type": "integer"},
                 "seq": {"type": "integer"},
                 "m": {"type": "integer"},
@@ -400,7 +445,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "code": {"type": "string"},
                 "filename": {"type": "string", "default": "model.py"},
                 "dtype": {"type": "string", "default": "bf16"},
-                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
                 "batch": {"type": "integer"},
                 "seq": {"type": "integer"},
                 "m": {"type": "integer"},
@@ -442,7 +487,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "before_filename": {"type": "string", "default": "before.py"},
                 "after_filename": {"type": "string", "default": "after.py"},
                 "dtype": {"type": "string", "default": "bf16"},
-                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
                 "batch": {"type": "integer"},
                 "seq": {"type": "integer"},
                 "backward": {"type": "boolean", "default": False},
@@ -493,7 +538,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                 },
                 "ptxas_logs": {"type": "object", "additionalProperties": {"type": "string"}},
-                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
             },
         },
         "outputSchema": {
@@ -522,7 +567,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "filename": {"type": "string", "default": "kernel.cu"},
                 "ptxas_log": {"type": "string"},
                 "run_ptxas": {"type": "boolean", "default": True},
-                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
             },
         },
         "outputSchema": {
@@ -551,7 +596,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["op"],
             "properties": {
                 "op": {"type": "string", "enum": ["gemm", "attention", "moe", "elementwise", "allreduce"]},
-                "gpu": {"type": "string", "enum": ["h200", "h100", "a100", "l40s"], "default": "h200"},
+                "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
                 "dtype": {"type": "string", "default": "bf16"},
                 "m": {"type": "integer"},
                 "n": {"type": "integer"},
@@ -650,6 +695,75 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "advise_workload",
+        "title": "Cross-GPU Pareto Advisor",
+        "description": (
+            "Evaluate a PyTorch/Triton/CUDA script across B200, H200, H100, A100, and L40S on CPU "
+            "to rank VRAM fit, latency, Pareto frontier, and lowest $/1M steps."
+        ),
+        "annotations": _ro_annotations("Cross-GPU Cost/Latency Advisor"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "code": {"type": "string"},
+                "filename": {"type": "string", "default": "model.py"},
+                "dtype": {"type": "string", "default": "bf16"},
+                "gpus": {"type": "array", "items": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"]}},
+                "backward": {"type": "boolean", "default": False},
+                "optimize": {"type": "string", "enum": ["cost", "latency"], "default": "cost"},
+                "max_latency_ms": {"type": "number"},
+                "max_hourly_usd": {"type": "number"},
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "required": ["status", "options", "verdict"],
+            "properties": {
+                "status": {"type": "string"},
+                "recommended_gpu": {"type": ["string", "null"]},
+                "pareto_gpus": {"type": "array", "items": {"type": "string"}},
+                "verdict": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "object"}},
+            },
+        },
+    },
+    {
+        "name": "serve_sla",
+        "title": "LLM Serving SLA Simulator",
+        "description": (
+            "Simulate continuous-batching vLLM/SGLang serving (KV-cache OOM cliff, TTFT, TPOT, "
+            "tok/s/user, and $/1M output tokens) across concurrency sweeps."
+        ),
+        "annotations": _ro_annotations("Continuous-Batching LLM Serving Simulator"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model": {"type": "string", "default": "llama-3-70b"},
+                "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
+                "tp": {"type": "integer", "default": 1},
+                "dtype": {"type": "string"},
+                "kv_dtype": {"type": "string", "default": "fp8"},
+                "prompt_len": {"type": "integer", "default": 4096},
+                "output_len": {"type": "integer", "default": 512},
+                "engine": {"type": "string", "enum": ["vllm", "sglang"], "default": "vllm"},
+                "max_ttft_ms": {"type": "number", "default": 1000.0},
+                "max_tpot_ms": {"type": "number", "default": 50.0},
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "required": ["model", "max_concurrent_before_oom", "max_sla_concurrency", "sweep", "verdict"],
+            "properties": {
+                "model": {"type": "string"},
+                "max_concurrent_before_oom": {"type": "integer"},
+                "max_sla_concurrency": {"type": "integer"},
+                "verdict": {"type": "string"},
+                "sweep": {"type": "array", "items": {"type": "object"}},
+            },
+        },
+    },
 ]
 
 TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -661,19 +775,27 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "predict_op": _tool_predict_op,
     "size_workload": _tool_size_workload,
     "certify_receipt": _tool_certify_receipt,
+    "advise_workload": _tool_advise_workload,
+    "serve_sla": _tool_serve_sla,
 }
 
 RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
     {
         "uri": "gpudyno://hardware/specs",
         "name": "Calibrated GPU Hardware Specs",
-        "description": "Empirical H200 SXM, H100 SXM5, A100 80GB, and L40S specs, HBM3e curves, and noise floors.",
+        "description": "Empirical B200, H200 SXM, H100 SXM5, A100 80GB, and L40S specs, HBM curves, and noise floors.",
         "mimeType": "application/json",
     },
     {
         "uri": "gpudyno://models/catalog",
         "name": "LLM Sizing Model Catalog",
-        "description": "Pre-configured open-weight LLM architectures supported by size_workload.",
+        "description": "Pre-configured open-weight LLM architectures supported by size_workload and serve_sla.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "gpudyno://calibration/packs",
+        "name": "Stack-Versioned Calibration Packs",
+        "description": "Validation status (bare-metal blind-validated vs analytical), MAPE, Kendall tau, and stack versions per GPU SKU.",
         "mimeType": "application/json",
     },
 ]
@@ -699,6 +821,9 @@ def _read_resource(uri: str) -> dict[str, Any]:
     if uri == "gpudyno://models/catalog":
         cat_payload = {k: asdict(v) for k, v in MODEL_CATALOG.items()}
         return {"uri": uri, "mimeType": "application/json", "text": json.dumps(cat_payload, indent=2)}
+    if uri == "gpudyno://calibration/packs":
+        packs_payload = [p.to_dict() for p in list_calibration_packs()]
+        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(packs_payload, indent=2)}
     raise KeyError(f"Unknown resource URI: {uri}")
 
 
@@ -785,10 +910,10 @@ class GpudynoMCPServer:
                         },
                     )
 
-            # Isolate stdout during tool execution so user print() statements never corrupt stdio JSON-RPC
+            # Isolate stdout under TRACE_LOCK so concurrent HTTP/MCP tool calls never cross-talk stdout
             captured_stdout = io.StringIO()
             try:
-                with contextlib.redirect_stdout(captured_stdout):
+                with TRACE_LOCK, contextlib.redirect_stdout(captured_stdout):
                     payload = TOOL_HANDLERS[tool_name](tool_args)
                 return self._result(
                     req_id,
@@ -810,6 +935,9 @@ class GpudynoMCPServer:
                         "isError": True,
                     },
                 )
+
+        if method == "prompts/list":
+            return self._result(req_id, {"prompts": []})
 
         if method == "resources/list":
             return self._result(req_id, {"resources": RESOURCE_DEFINITIONS})

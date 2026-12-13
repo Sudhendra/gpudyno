@@ -242,3 +242,291 @@ def simulate_serving_8xh200(cfg: ServingSimConfig, hw: H200Spec = H200_SXM) -> S
         cold_chunk_breakdown_ms=cold_brk,
         notes=notes,
     )
+
+
+# ---------------------------------------------------------------------------
+# Serving Simulator v2: Continuous-Batching vLLM / SGLang SLA Envelope
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ServingSlaPoint:
+    concurrency: int
+    fits_kv_cache: bool
+    kv_cache_gb: float
+    total_vram_gb: float
+    ttft_ms: float
+    tpot_ms: float
+    tok_s_per_user: float
+    total_tok_s: float
+    cost_per_1m_output_tokens_usd: float
+    sla_met: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "concurrency": self.concurrency,
+            "fits_kv_cache": self.fits_kv_cache,
+            "kv_cache_gb": round(self.kv_cache_gb, 2),
+            "total_vram_gb": round(self.total_vram_gb, 2),
+            "ttft_ms": round(self.ttft_ms, 1),
+            "tpot_ms": round(self.tpot_ms, 2),
+            "tok_s_per_user": round(self.tok_s_per_user, 1),
+            "total_tok_s": round(self.total_tok_s, 1),
+            "cost_per_1m_output_tokens_usd": round(self.cost_per_1m_output_tokens_usd, 3),
+            "sla_met": self.sla_met,
+        }
+
+
+@dataclass
+class ServingSlaReport:
+    model_name: str
+    gpu_key: str
+    gpu_name: str
+    tp: int
+    dtype: str
+    kv_dtype: str
+    prompt_len: int
+    output_len: int
+    engine: str
+    weights_gb: float
+    runtime_overhead_gb: float
+    available_kv_gb: float
+    usable_vram_gb: float
+    kv_per_req_gb: float
+    max_concurrent_before_oom: int
+    max_sla_concurrency: int
+    total_hourly_usd: float
+    max_ttft_ms: float | None
+    max_tpot_ms: float | None
+    sweep: list[ServingSlaPoint]
+    verdict: str
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model": self.model_name,
+            "gpu_key": self.gpu_key,
+            "gpu_name": self.gpu_name,
+            "tp": self.tp,
+            "dtype": self.dtype,
+            "kv_dtype": self.kv_dtype,
+            "prompt_len": self.prompt_len,
+            "output_len": self.output_len,
+            "engine": self.engine,
+            "memory_gb": {
+                "weights": round(self.weights_gb, 2),
+                "runtime_overhead": round(self.runtime_overhead_gb, 2),
+                "available_kv": round(self.available_kv_gb, 2),
+                "kv_per_request": round(self.kv_per_req_gb, 3),
+                "total_capacity": round(self.usable_vram_gb, 1),
+            },
+            "max_concurrent_before_oom": self.max_concurrent_before_oom,
+            "max_sla_concurrency": self.max_sla_concurrency,
+            "total_hourly_usd": round(self.total_hourly_usd, 2),
+            "sla_targets": {"max_ttft_ms": self.max_ttft_ms, "max_tpot_ms": self.max_tpot_ms},
+            "sweep": [p.to_dict() for p in self.sweep],
+            "verdict": self.verdict,
+            "notes": self.notes,
+        }
+
+
+def simulate_llm_serving_sla(
+    model_name: str = "llama-3-70b",
+    gpu_key: str = "h200",
+    tp: int = 1,
+    dtype: str | None = None,
+    kv_dtype: str = "fp8",
+    prompt_len: int = 4096,
+    output_len: int = 512,
+    engine: str = "vllm",
+    concurrencies: tuple[int, ...] | list[int] = (1, 4, 8, 16, 32, 64, 128),
+    max_ttft_ms: float | None = 1000.0,
+    max_tpot_ms: float | None = 50.0,
+    gpu_utilization: float = 0.90,
+    hourly_rate_per_gpu: float | None = None,
+    params_b: float | None = None,
+) -> ServingSlaReport:
+    """Continuous-batching LLM serving SLA simulator (vLLM / SGLang).
+
+    Models weights + PagedAttention KV-cache OOM cliff, chunked-prefill TTFT,
+    decode TPOT (HBM weight + KV streaming + TP AllReduce), and $/1M output tokens.
+    """
+    from .advisor import resolve_model
+    from .analytical import simulate_allreduce, simulate_attention, simulate_gemm
+    from .hardware import DEFAULT_HOURLY_RATES, SPECS
+
+    gk = gpu_key.lower()
+    if gk not in SPECS:
+        raise ValueError(f"Unsupported GPU '{gpu_key}'. Choose from: {', '.join(SPECS.keys())}")
+    hw = SPECS[gk]
+    tp_n = max(1, int(tp))
+    model = resolve_model(model_name, params_b=params_b)
+    w_dtype = (dtype or model.default_dtype).lower()
+    kv_dt = kv_dtype.lower()
+
+    w_bytes_per_param = hw.dtype_bytes(w_dtype)
+    kv_bytes_per_elem = hw.dtype_bytes(kv_dt)
+
+    weights_gb = (model.params_b * 1e9 * w_bytes_per_param) / 1e9
+    total_vram_cap = hw.hbm_capacity_gb * tp_n * max(0.5, min(0.95, gpu_utilization))
+    # CUDA context + activations + PagedAttention block tables (~2.5 GB/GPU + 6% weight overhead)
+    runtime_overhead_gb = 2.5 * tp_n + weights_gb * 0.06
+    available_kv_gb = max(0.0, total_vram_cap - weights_gb - runtime_overhead_gb)
+
+    seq_total = max(1, int(prompt_len) + int(output_len))
+    # 2 (K & V) * n_layers * n_kv_heads * head_dim * seq_total * kv_bytes_per_elem
+    kv_per_req_bytes = 2.0 * model.n_layers * model.n_kv_heads * model.head_dim * seq_total * kv_bytes_per_elem
+    kv_per_req_gb = kv_per_req_bytes / 1e9
+    max_before_oom = int(available_kv_gb // kv_per_req_gb) if (available_kv_gb > 0 and kv_per_req_gb > 0) else 0
+
+    rate = hourly_rate_per_gpu if hourly_rate_per_gpu is not None else DEFAULT_HOURLY_RATES.get(gk, 3.0)
+    total_hourly = rate * tp_n
+
+    # Engine runtime overhead factor (SGLang slightly lower Python scheduling overhead than stock vLLM)
+    sched_overhead_ms = 1.4 if engine.lower() == "sglang" else 2.2
+
+    # Base single-request prefill time (compute + attention across all layers, split across TP)
+    active_weights_per_gpu_bytes = (model.active_params_b * 1e9 * w_bytes_per_param) / tp_n
+    prefill_flops_per_gpu = (2.0 * model.active_params_b * 1e9 * prompt_len) / tp_n
+    sustained_tflops = hw.effective_tflops(w_dtype, sustained=True)
+    # Use real GEMM model for a representative MLP projection to capture tile/wave efficiency
+    rep_gemm = simulate_gemm(
+        m=min(prompt_len, 4096),
+        n=max(256, model.inter_dim // tp_n),
+        k=model.hidden_dim,
+        dtype=w_dtype,
+        hw=hw,
+    )
+    prefill_eff = max(0.35, min(0.95, rep_gemm.sol_efficiency))
+    prefill_compute_ms = (prefill_flops_per_gpu / max(sustained_tflops * 1e12 * prefill_eff, 1e9)) * 1e3
+    prefill_attn = simulate_attention(
+        batch=1,
+        q_len=prompt_len,
+        kv_len=prompt_len,
+        n_q_heads=max(1, model.n_q_heads // tp_n),
+        n_kv_heads=max(1, model.n_kv_heads // tp_n),
+        head_dim=model.head_dim,
+        dtype=w_dtype,
+        kv_dtype=kv_dt,
+        hw=hw,
+    )
+    prefill_attn_ms = (prefill_attn.predicted_us * model.n_layers) / 1e3
+    ar_prefill_ms = 0.0
+    if tp_n > 1:
+        ar_p = simulate_allreduce(
+            msg_bytes=int(prompt_len * model.hidden_dim * 2),
+            num_gpus=tp_n,
+            hw=hw,
+        )
+        # 2 AllReduces per layer (after attention + after MLP)
+        ar_prefill_ms = (ar_p.predicted_us * 2.0 * model.n_layers) / 1e3
+    base_prefill_ms = prefill_compute_ms + prefill_attn_ms + ar_prefill_ms + sched_overhead_ms
+
+    # Sweep concurrency
+    sweep: list[ServingSlaPoint] = []
+    max_sla_c = 0
+    for c in sorted({max(1, int(x)) for x in concurrencies}):
+        kv_gb = kv_per_req_gb * c
+        total_vram = weights_gb + runtime_overhead_gb + kv_gb
+        fits_kv = (weights_gb + runtime_overhead_gb < total_vram_cap) and (c <= max_before_oom)
+
+        # Decode step latency (TPOT): stream active weights once + read KV cache for c active users
+        kv_step_bytes_per_gpu = (kv_per_req_bytes * c * 0.70) / tp_n  # average active context ~70% full
+        total_step_bytes = active_weights_per_gpu_bytes + kv_step_bytes_per_gpu
+        bw_tb_s = hw.cold_hbm_bw_tb_s(total_step_bytes) * 0.84  # practical continuous-batching HBM efficiency
+        hbm_step_ms = (total_step_bytes / max(bw_tb_s * 1e12, 1e9)) * 1e3
+
+        # Compute floor when batch c becomes large enough to cross the ridge point
+        decode_flops_per_gpu = (2.0 * model.active_params_b * 1e9 * c) / tp_n
+        comp_step_ms = (decode_flops_per_gpu / max(sustained_tflops * 1e12 * 0.72, 1e9)) * 1e3
+
+        ar_decode_ms = 0.0
+        if tp_n > 1:
+            ar_d = simulate_allreduce(
+                msg_bytes=int(c * model.hidden_dim * 2),
+                num_gpus=tp_n,
+                hw=hw,
+            )
+            ar_decode_ms = (ar_d.predicted_us * 2.0 * model.n_layers) / 1e3
+
+        tpot_ms = max(hbm_step_ms, comp_step_ms) + ar_decode_ms + sched_overhead_ms
+        # Continuous-batching chunked prefill queuing increases TTFT smoothly with concurrency
+        ttft_ms = base_prefill_ms * (1.0 + 0.045 * max(0, c - 1)) + tpot_ms * min(c, 8) * 0.35
+
+        tok_s_user = 1000.0 / max(tpot_ms, 0.1)
+        total_tok_s = tok_s_user * c
+        cost_1m_out = (1e6 / max(total_tok_s * 3600.0, 1.0)) * total_hourly
+
+        sla_ok = fits_kv
+        if max_ttft_ms is not None and ttft_ms > max_ttft_ms:
+            sla_ok = False
+        if max_tpot_ms is not None and tpot_ms > max_tpot_ms:
+            sla_ok = False
+        if sla_ok and c > max_sla_c:
+            max_sla_c = c
+
+        sweep.append(
+            ServingSlaPoint(
+                concurrency=c,
+                fits_kv_cache=fits_kv,
+                kv_cache_gb=kv_gb,
+                total_vram_gb=total_vram,
+                ttft_ms=ttft_ms,
+                tpot_ms=tpot_ms,
+                tok_s_per_user=tok_s_user,
+                total_tok_s=total_tok_s,
+                cost_per_1m_output_tokens_usd=cost_1m_out,
+                sla_met=sla_ok,
+            )
+        )
+
+    notes = [
+        f"PagedAttention KV budget: {available_kv_gb:.1f} GB available ({kv_per_req_gb:.3f} GB/req at {seq_total} ctx, {kv_dt.upper()}).",
+        f"KV-cache OOM cliff: up to {max_before_oom} concurrent requests before eviction/OOM.",
+    ]
+    if hw.calibration_status != "bare_metal_blind_validated":
+        notes.append(f"{hw.name} uses analytical curve pending bare-metal verify_gpu.py calibration.")
+
+    if max_before_oom == 0:
+        verdict = (
+            f"OOM: {model.name} ({w_dtype.upper()}, {weights_gb:.1f} GB weights) does not fit on "
+            f"{tp_n}x {gk.upper()} ({total_vram_cap:.1f} GB usable). Increase --tp or quantize weights."
+        )
+    elif max_sla_c > 0:
+        best_pt = next(p for p in reversed(sweep) if p.concurrency == max_sla_c)
+        verdict = (
+            f"PASS up to {max_sla_c} concurrent users on {tp_n}x {gk.upper()} ({engine}): "
+            f"TTFT {best_pt.ttft_ms:.0f} ms, TPOT {best_pt.tpot_ms:.1f} ms ({best_pt.tok_s_per_user:.1f} tok/s/user), "
+            f"${best_pt.cost_per_1m_output_tokens_usd:.3f}/1M output tok."
+        )
+    else:
+        first_fit = next((p for p in sweep if p.fits_kv_cache), sweep[0])
+        verdict = (
+            f"SLA MISSED on {tp_n}x {gk.upper()} (fits up to {max_before_oom} users, "
+            f"but c=1 TTFT={first_fit.ttft_ms:.0f} ms, TPOT={first_fit.tpot_ms:.1f} ms). Increase --tp or relax SLA."
+        )
+
+    return ServingSlaReport(
+        model_name=model.name,
+        gpu_key=gk,
+        gpu_name=hw.name,
+        tp=tp_n,
+        dtype=w_dtype,
+        kv_dtype=kv_dt,
+        prompt_len=prompt_len,
+        output_len=output_len,
+        engine=engine,
+        weights_gb=weights_gb,
+        runtime_overhead_gb=runtime_overhead_gb,
+        available_kv_gb=available_kv_gb,
+        usable_vram_gb=total_vram_cap,
+        kv_per_req_gb=kv_per_req_gb,
+        max_concurrent_before_oom=max_before_oom,
+        max_sla_concurrency=max_sla_c,
+        total_hourly_usd=total_hourly,
+        max_ttft_ms=max_ttft_ms,
+        max_tpot_ms=max_tpot_ms,
+        sweep=sweep,
+        verdict=verdict,
+        notes=notes,
+    )

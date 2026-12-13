@@ -20,6 +20,7 @@ import importlib.util
 import inspect
 import math
 import sys
+import threading
 import traceback
 import warnings
 from dataclasses import dataclass, field
@@ -92,6 +93,10 @@ def torch_available() -> bool:
         return True
     except Exception:
         return False
+
+
+# Global lock protecting torch monkeypatches, sys.path, and stdout capture during concurrent HTTP/MCP tracing
+TRACE_LOCK = threading.RLock()
 
 
 def _dtype_str_from_torch(dt: Any) -> str:
@@ -518,6 +523,7 @@ def trace_pytorch_file(
         "live_act_bytes": 0,
         "peak_act_bytes": 0,
         "seen_storages": set(),
+        "storage_refs": [],  # Keep FakeTensor storage handles alive for trace duration to prevent GC id() reuse
     }
 
     def _account_vram(tensors: list[Any], is_recording: bool) -> None:
@@ -528,11 +534,14 @@ def trace_pytorch_file(
             if nb <= 0:
                 continue
             try:
-                sid = id(t.untyped_storage())
+                st = t.untyped_storage()
+                sid = id(st)
             except Exception:
+                st = t
                 sid = id(t)
             if sid not in state["seen_storages"]:
                 state["seen_storages"].add(sid)
+                state["storage_refs"].append(st)
                 state["live_act_bytes"] += nb
                 if state["live_act_bytes"] > state["peak_act_bytes"]:
                     state["peak_act_bytes"] = state["live_act_bytes"]
@@ -791,7 +800,7 @@ def trace_pytorch_file(
     entry_used = ""
 
     try:
-        with _shim_cuda_for_cpu_dryrun(torch):
+        with TRACE_LOCK, _shim_cuda_for_cpu_dryrun(torch):
             with FakeTensorMode(allow_non_fake_inputs=True):
                 with HighLevelFusedMode(), LowLevelAtenMode():
                     # 1. Load & execute module top-level under FakeTensorMode (recording ON to catch script-style ops)
@@ -821,6 +830,7 @@ def trace_pytorch_file(
                         state["peak_act_bytes"] = 0
                         state["live_act_bytes"] = 0
                         state["seen_storages"].clear()
+                        state["storage_refs"].clear()
                         state["recording"] = True
                         entry_used = f"{entry}()"
                         ns[entry]()
@@ -883,6 +893,7 @@ def trace_pytorch_file(
                             state["peak_act_bytes"] = 0
                             state["live_act_bytes"] = 0
                             state["seen_storages"].clear()
+                            state["storage_refs"].clear()
                             state["recording"] = True
                             ctx = contextlib.nullcontext() if backward else torch.no_grad()
                             with ctx:

@@ -50,7 +50,7 @@ def test_mcp_protocol_lifecycle_and_errors():
     assert resps[0]["result"]["serverInfo"]["name"] == "gpudyno"
     assert resps[1]["id"] == 2 and resps[1]["result"] == {}
     assert resps[2]["id"] == 3 and len(resps[2]["result"]["tools"]) == len(TOOL_DEFINITIONS)
-    assert resps[3]["id"] == 4 and len(resps[3]["result"]["resources"]) == 2
+    assert resps[3]["id"] == 4 and len(resps[3]["result"]["resources"]) == 3
     specs = json.loads(resps[4]["result"]["contents"][0]["text"])
     assert "h200" in specs and specs["h200"]["hbm_capacity_gb"] == 141.0
     models = json.loads(resps[5]["result"]["contents"][0]["text"])
@@ -162,7 +162,7 @@ def test_mcp_all_tools_and_stdout_isolation():
 
 def test_mcp_registry_annotations_output_schemas_and_manifests():
     """Verify Glama / Smithery / Official MCP Registry readiness (annotations + outputSchema + manifests)."""
-    assert len(TOOL_DEFINITIONS) == 8
+    assert len(TOOL_DEFINITIONS) == 10
     for tool in TOOL_DEFINITIONS:
         assert tool.get("title"), f"Missing title on {tool['name']}"
         ann = tool.get("annotations")
@@ -175,8 +175,8 @@ def test_mcp_registry_annotations_output_schemas_and_manifests():
         assert isinstance(out_schema, dict) and out_schema.get("type") == "object"
         assert out_schema.get("required"), f"Missing required fields in outputSchema for {tool['name']}"
 
-    # Keep total MCP tool declaration footprint compact (< 14 KB / ~3,500 tokens)
-    assert len(json.dumps(TOOL_DEFINITIONS)) < 14000
+    # Keep total MCP tool declaration footprint compact (< 18 KB / ~4,500 tokens across 10 tools)
+    assert len(json.dumps(TOOL_DEFINITIONS)) < 18000
 
     glama = json.loads(Path("glama.json").read_text(encoding="utf-8"))
     assert "Sudhendra" in glama["maintainers"]
@@ -317,7 +317,7 @@ def test_http_api_router_and_live_server():
         assert st == 202 and notif_res is None
 
         st, _, tools_res = _post_mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        assert st == 200 and len(tools_res["result"]["tools"]) == 8
+        assert st == 200 and len(tools_res["result"]["tools"]) == 10
 
         st, _, call_res = _post_mcp({
             "jsonrpc": "2.0",

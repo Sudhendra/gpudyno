@@ -157,7 +157,7 @@ def simulate_gemm(
     batch: int = 1,
     use_graph: bool = True,
     cold_l2: bool = True,
-    power_limit_w: float = 700.0,
+    power_limit_w: float | None = None,
     node_class: str = "normal",
     split_k: int | None = None,
     tile_m: int | None = None,
@@ -288,8 +288,9 @@ def simulate_gemm(
         )
     if m < 32 and ai < 30:
         warnings.append("Small-M GEMV regime: HBM-bound; custom split-K GEMV beats cuBLASLt by 15-40%.")
-    if power_limit_w < 650:
-        warnings.append(f"Power-capped at {power_limit_w:.0f}W -> SM clock derated to ~{eff_clk:.0f} MHz.")
+    eff_power_w = hw.tdp_watts if power_limit_w is None else power_limit_w
+    if eff_power_w < hw.tdp_watts * 0.93:
+        warnings.append(f"Power-capped at {eff_power_w:.0f}W -> SM clock derated to ~{eff_clk:.0f} MHz.")
     if node_class == "slow":
         warnings.append("Slow cloud node class (~10% bimodal H200 penalty applied).")
 
@@ -340,7 +341,7 @@ def simulate_attention(
     kv_dtype: str = "fp8",
     sliding_window: int | None = None,
     use_graph: bool = True,
-    power_limit_w: float = 700.0,
+    power_limit_w: float | None = None,
     node_class: str = "normal",
     hw: H200Spec = H200_SXM,
 ) -> SimResult:
@@ -496,7 +497,7 @@ def simulate_moe(
     act_dtype: str = "bf16",
     routing: str = "real_skewed",
     use_graph: bool = True,
-    power_limit_w: float = 700.0,
+    power_limit_w: float | None = None,
     node_class: str = "normal",
     hw: H200Spec = H200_SXM,
     db: sqlite3.Connection | None = None,
@@ -621,7 +622,7 @@ def simulate_elementwise(
     is_reduction: bool = False,
     use_graph: bool = True,
     cold_l2: bool = True,
-    power_limit_w: float = 700.0,
+    power_limit_w: float | None = None,
     node_class: str = "normal",
     hw: H200Spec = H200_SXM,
 ) -> SimResult:

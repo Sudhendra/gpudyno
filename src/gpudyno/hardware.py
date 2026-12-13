@@ -20,6 +20,7 @@ class H200Spec:
 
     name: str = "NVIDIA H200 SXM (141GB HBM3e)"
     arch: str = "sm_90a (Hopper GH100)"
+    calibration_status: str = "bare_metal_blind_validated"
     sm_count: int = 132
     cuda_cores_per_sm: int = 128
     tensor_cores_per_sm: int = 4
@@ -135,24 +136,21 @@ class H200Spec:
 
     def effective_clock_mhz(
         self,
-        power_limit_w: float = 700.0,
+        power_limit_w: float | None = None,
         compute_intensity: float = 0.5,
         node_class: str = "normal",
     ) -> float:
-        """Estimate sustained SM clock (MHz) under power limit, workload intensity, and node class.
-
-        High-intensity dense Tensor Core GEMMs hit the 700W power wall and settle around
-        1.86-1.92 GHz (or ~1.53 GHz for massive 16k prefill GEMMs); memory-bound kernels
-        run closer to the 1980 MHz boost ceiling.
-        """
-        clamped_w = max(250.0, min(700.0, power_limit_w))
-        # Power-cap frequency scaling (cubic-ish P ~ f^2.3 => f ~ (P/P0)^0.43)
+        """Estimate sustained SM clock (MHz) under power limit, workload intensity, and node class."""
+        eff_w = self.tdp_watts if power_limit_w is None else power_limit_w
+        clamped_w = max(self.tdp_watts * 0.35, min(self.tdp_watts, eff_w))
+        # Power-cap frequency scaling (P ~ f^2.3 => f ~ (P/P0)^0.43)
         power_scale = (clamped_w / self.tdp_watts) ** 0.43
-        # Intensity derating: 0.0 (pure memory) -> 1980 MHz, 1.0 (sustained TC) -> 1860 MHz
-        base_at_700w = self.max_sm_clock_mhz - 120.0 * max(0.0, min(1.0, compute_intensity))
-        clock = base_at_700w * power_scale
+        # Intensity derating proportional to boost clock (120 MHz at 1980 MHz on H200)
+        derate_mhz = 120.0 * (self.max_sm_clock_mhz / 1980.0)
+        base_at_tdp = self.max_sm_clock_mhz - derate_mhz * max(0.0, min(1.0, compute_intensity))
+        clock = base_at_tdp * power_scale
         if node_class == "slow":
-            # Bimodal slow Modal nodes (~10% behind, p95 power < 665W)
+            # Bimodal slow cloud nodes (~10% behind)
             clock *= 1.0 / self.slow_node_multiplier
         return max(self.base_sm_clock_mhz * 0.75, min(self.max_sm_clock_mhz, clock))
 
@@ -174,7 +172,7 @@ class H200Spec:
     def effective_tflops(
         self,
         dtype: str,
-        power_limit_w: float = 700.0,
+        power_limit_w: float | None = None,
         sustained: bool = True,
         node_class: str = "normal",
     ) -> float:
@@ -196,10 +194,60 @@ class H200Spec:
 
 H200_SXM = H200Spec()
 
+# NVIDIA B200 SXM (Blackwell, 180GB HBM3e, 8.0 TB/s peak, native FP4 Tensor Cores)
+B200_SXM = H200Spec(
+    name="NVIDIA B200 SXM (180GB HBM3e)",
+    arch="sm_100a (Blackwell)",
+    calibration_status="analytical_pending_calibration",
+    sm_count=148,
+    l2_cache_bytes=126 * 1024 * 1024,
+    hbm_capacity_gb=180.0,
+    hbm_peak_tb_s=8.00,
+    nvlink_bw_gb_s=900.0,  # NVLink 5.0 (1.8 TB/s bidirectional)
+    base_sm_clock_mhz=1200.0,
+    max_sm_clock_mhz=1965.0,
+    sustained_sm_clock_mhz=1830.0,
+    mem_clock_mhz=4000.0,
+    tdp_watts=1000.0,
+    peak_tflops={
+        "nvfp4": 9000.0,
+        "fp8": 4500.0,
+        "int8": 4500.0,
+        "bf16": 2250.0,
+        "fp16": 2250.0,
+        "tf32": 1125.0,
+        "fp32": 80.0,
+        "fp64": 40.0,
+    },
+    sustained_tflops={
+        "nvfp4": 6400.0,
+        "fp8": 3350.0,
+        "int8": 3350.0,
+        "bf16": 1720.0,
+        "fp16": 1720.0,
+        "tf32": 860.0,
+        "fp32": 72.0,
+        "fp64": 36.0,
+    },
+    cold_hbm_curve=(
+        (1 * 1024 * 1024, 3.10),
+        (8 * 1024 * 1024, 4.40),
+        (32 * 1024 * 1024, 5.45),
+        (66 * 1024 * 1024, 6.10),
+        (128 * 1024 * 1024, 6.65),
+        (256 * 1024 * 1024, 7.05),
+        (512 * 1024 * 1024, 7.28),
+        (1024 * 1024 * 1024, 7.42),
+        (2048 * 1024 * 1024, 7.50),
+        (4096 * 1024 * 1024, 7.55),
+    ),
+)
+
 # NVIDIA H100 SXM5 (80GB HBM3, 3.35 TB/s peak): same Hopper GH100 compute die, slower HBM3
 H100_SXM = H200Spec(
     name="NVIDIA H100 SXM5 (80GB HBM3)",
     arch="sm_90a (Hopper GH100)",
+    calibration_status="analytical_pending_calibration",
     hbm_capacity_gb=80.0,
     hbm_peak_tb_s=3.35,
     mem_clock_mhz=2619.0,
@@ -221,11 +269,13 @@ H100_SXM = H200Spec(
 A100_SXM = H200Spec(
     name="NVIDIA A100 80GB SXM4",
     arch="sm_80 (Ampere)",
+    calibration_status="analytical_pending_calibration",
     sm_count=108,
     l2_cache_bytes=40 * 1024 * 1024,
     hbm_capacity_gb=80.0,
     hbm_peak_tb_s=2.039,
     nvlink_bw_gb_s=300.0,
+    base_sm_clock_mhz=765.0,
     max_sm_clock_mhz=1410.0,
     sustained_sm_clock_mhz=1350.0,
     mem_clock_mhz=1593.0,
@@ -246,11 +296,13 @@ A100_SXM = H200Spec(
 L40S_PCIE = H200Spec(
     name="NVIDIA L40S 48GB PCIe",
     arch="sm_89 (Ada Lovelace)",
+    calibration_status="analytical_pending_calibration",
     sm_count=142,
     l2_cache_bytes=96 * 1024 * 1024,
     hbm_capacity_gb=48.0,
     hbm_peak_tb_s=0.864,
     nvlink_bw_gb_s=32.0,  # PCIe Gen4 x16 only (no NVLink)
+    base_sm_clock_mhz=1110.0,
     max_sm_clock_mhz=2520.0,
     sustained_sm_clock_mhz=2350.0,
     mem_clock_mhz=2250.0,
@@ -268,6 +320,7 @@ L40S_PCIE = H200Spec(
 )
 
 DEFAULT_HOURLY_RATES: dict[str, float] = {
+    "b200": 6.50,
     "h200": 4.54,
     "h100": 3.00,
     "a100": 1.65,
@@ -275,6 +328,7 @@ DEFAULT_HOURLY_RATES: dict[str, float] = {
 }
 
 SPECS: dict[str, H200Spec] = {
+    "b200": B200_SXM,
     "h200": H200_SXM,
     "h100": H100_SXM,
     "a100": A100_SXM,

@@ -428,7 +428,7 @@ bind("trace",async signal => {
     return {mode:"Crash detected",load:["Crash"],nodes:[box]};
   }
   const ops = s?.ops?.length ? s.ops : d.ops || [];
-  const capacity = hardware[source.gpu]?.hbm_capacity_gb ?? ({h200:141,h100:80,a100:80,l40s:48})[source.gpu];
+  const capacity = hardware[source.gpu]?.hbm_capacity_gb ?? ({b200:180,h200:141,h100:80,a100:80,l40s:48})[source.gpu];
   const oom = d.status === "OOM" || d.vram_gb > capacity;
   const nodes = [metrics(
     ["Predicted step",d.total_us+" µs","95% CI "+d.ci_95_us.join(" to ")+" µs"],
@@ -485,10 +485,10 @@ bind("diff",async signal => {
 });
 
 let hardware = {};
-const memories = {h200:"HBM3e",h100:"HBM3",a100:"HBM2e",l40s:"GDDR6"};
+const memories = {b200:"HBM3e",h200:"HBM3e",h100:"HBM3",a100:"HBM2e",l40s:"GDDR6"};
 function profile() {
   const key = value("gpu"), h = hardware[key];
-  $("chip").textContent = {h200:"Hopper H200 SXM",h100:"Hopper H100 SXM5",a100:"Ampere A100",l40s:"Ada L40S"}[key];
+  $("chip").textContent = {b200:"Blackwell B200 SXM",h200:"Hopper H200 SXM",h100:"Hopper H100 SXM5",a100:"Ampere A100",l40s:"Ada L40S"}[key];
   $("memory").textContent = memories[key];
   $("spec").replaceChildren();
   if (roof) draw();

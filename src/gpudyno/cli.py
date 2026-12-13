@@ -17,7 +17,9 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__
+from .advise import DEFAULT_ADVISE_GPUS, advise_file
 from .advisor import MODEL_CATALOG, evaluate_workload_sizing, export_sizing_markdown
+from .calibration_packs import list_calibration_packs
 from .analytical import (
     SimResult,
     analyze_kernel_source,
@@ -44,7 +46,7 @@ from .hardware import H100_SXM, H200_SXM, SPECS
 from .ir_features import extract_kernel_ir_features
 from .mcp_server import GpudynoMCPServer, get_client_config_snippets
 from .ranker import evaluate_phase5_gate, evaluate_same_shape_ranking, kendall_tau_b, rank_source_files
-from .serving_sim import ServingSimConfig, simulate_serving_8xh200, translate_proxy_to_judge
+from .serving_sim import ServingSimConfig, simulate_llm_serving_sla, simulate_serving_8xh200, translate_proxy_to_judge
 from .sol import sol_headroom_file
 from .verifier import certify_receipt, compare_against_receipt, write_verify_script
 
@@ -839,8 +841,113 @@ def cmd_rank(
     console.print(t)
 
 
+@app.command("advise")
+def cmd_advise(
+    file: Path = typer.Argument(..., exists=True, help="Path to .py (PyTorch/Triton) or .cu/.ptx file"),
+    dtype: str = typer.Option("bf16", "--dtype"),
+    gpus: str = typer.Option("b200,h200,h100,a100,l40s", "--gpus", help="Comma-separated GPU keys to compare"),
+    steps: int = typer.Option(1000, "--steps"),
+    backward: bool = typer.Option(False, "--backward"),
+    batch: Optional[int] = typer.Option(None, "--batch", "-b"),
+    seq: Optional[int] = typer.Option(None, "--seq"),
+    entry: Optional[str] = typer.Option(None, "--entry"),
+    ast_only: bool = typer.Option(False, "--ast-only"),
+    optimize: str = typer.Option("cost", "--optimize", help="Optimize for 'cost' or 'latency'"),
+    max_latency_ms: Optional[float] = typer.Option(None, "--max-latency-ms"),
+    max_hourly_usd: Optional[float] = typer.Option(None, "--max-hourly-usd"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compare a PyTorch/Triton/CUDA workload across B200, H200, H100, A100, and L40S for cost and latency."""
+    gpu_list = [g.strip().lower() for g in gpus.split(",") if g.strip()] or list(DEFAULT_ADVISE_GPUS)
+    rep = advise_file(
+        file,
+        dtype=dtype,
+        gpus=gpu_list,
+        steps=steps,
+        backward=backward,
+        batch=batch,
+        seq=seq,
+        entry=entry,
+        ast_only=ast_only,
+        optimize=optimize,
+        max_latency_ms=max_latency_ms,
+        max_hourly_usd=max_hourly_usd,
+    )
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+        if rep.status == "CRASH_DETECTED":
+            raise typer.Exit(1)
+        return
+
+    if rep.status == "CRASH_DETECTED":
+        console.print(f"[red]crash:[/red] {rep.verdict}")
+        raise typer.Exit(1)
+
+    t = _tbl(f"Cross-GPU Pareto Advisor ({Path(rep.file_path).name} | {dtype.upper()} | vram={rep.vram_gb:.2f} GB)")
+    t.add_column("GPU")
+    t.add_column("GPUS", justify="right")
+    t.add_column("STEP", justify="right")
+    t.add_column("SOL %", justify="right")
+    t.add_column("$/HR", justify="right")
+    t.add_column("$/1M STEPS", justify="right")
+    t.add_column("PARETO")
+    t.add_column("CALIBRATION")
+    for o in rep.options:
+        mark = "[green]*[/green]" if o.gpu_key == rep.recommended_gpu else " "
+        pareto = "[cyan]YES[/cyan]" if o.pareto_optimal else "[dim]no[/dim]"
+        cal = "[green]bare-metal[/green]" if o.calibration_status == "bare_metal_blind_validated" else "[dim]analytical[/dim]"
+        t.add_row(
+            f"{mark} {o.gpu_key.upper()}",
+            f"{o.min_gpus}x",
+            f"{o.step_us:,.1f} us",
+            f"{o.overall_sol_pct:.0f}%",
+            f"${o.total_hourly_usd:.2f}",
+            f"${o.cost_per_1m_steps_usd:.2f}",
+            pareto,
+            cal,
+        )
+    console.print(t)
+    console.print(f"[bold]verdict:[/bold] {rep.verdict}")
+    for note in rep.notes:
+        console.print(f"  [dim]{note}[/dim]")
+
+
+@app.command("packs")
+def cmd_packs(
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """List stack-versioned GPU calibration packs and validation metrics."""
+    packs = list_calibration_packs()
+    if json_out:
+        typer.echo(json.dumps({"packs": [p.to_dict() for p in packs]}, indent=2))
+        return
+    t = _tbl("gpudyno Stack-Versioned Calibration Packs")
+    t.add_column("SKU")
+    t.add_column("PACK ID")
+    t.add_column("STATUS")
+    t.add_column("MAPE", justify="right")
+    t.add_column("TAU", justify="right")
+    t.add_column("STACK")
+    for p in packs:
+        st = "[green]validated[/green]" if p.status == "bare_metal_blind_validated" else "[yellow]analytical[/yellow]"
+        mape = f"{p.validated_mape_pct:.2f}%" if p.validated_mape_pct is not None else "-"
+        tau = f"{p.kendall_tau:.3f}" if p.kendall_tau is not None else "-"
+        t.add_row(p.gpu_key.upper(), p.pack_id, st, mape, tau, f"torch {p.pytorch_version} / CUDA {p.cuda_version}")
+    console.print(t)
+
+
 @app.command("serve")
 def cmd_serve(
+    model: Optional[str] = typer.Option(None, "--model", help="LLM model for v2 continuous-batching SLA sweep (e.g. llama-3-70b)"),
+    gpu: str = typer.Option("h200", "--gpu", help="Target GPU SKU for --model mode (b200, h200, h100, a100, l40s)"),
+    tp: int = typer.Option(1, "--tp", help="Tensor parallel GPU count for --model mode"),
+    dtype: Optional[str] = typer.Option(None, "--dtype", help="Weight dtype (nvfp4, fp8, bf16)"),
+    kv_dtype: str = typer.Option("fp8", "--kv-dtype", help="KV cache dtype (fp8, bf16)"),
+    prompt_len: int = typer.Option(4096, "--prompt-len"),
+    output_len: int = typer.Option(512, "--output-len"),
+    engine: str = typer.Option("vllm", "--engine", help="Serving engine (vllm or sglang)"),
+    max_ttft_ms: Optional[float] = typer.Option(1000.0, "--max-ttft-ms"),
+    max_tpot_ms: Optional[float] = typer.Option(50.0, "--max-tpot-ms"),
     preset: str = typer.Option("current", "--preset"),
     placement: bool = typer.Option(False, "--placement"),
     overlap: bool = typer.Option(False, "--overlap"),
@@ -850,7 +957,48 @@ def cmd_serve(
     translate_proxy: Optional[float] = typer.Option(None, "--translate-proxy"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Simulate 8xH200 serving throughput or translate proxy gains to production gains."""
+    """Simulate continuous-batching vLLM/SGLang serving SLAs (--model) or 8xH200 serving stack."""
+    if model is not None:
+        sla_rep = simulate_llm_serving_sla(
+            model_name=model,
+            gpu_key=gpu,
+            tp=tp,
+            dtype=dtype,
+            kv_dtype=kv_dtype,
+            prompt_len=prompt_len,
+            output_len=output_len,
+            engine=engine,
+            max_ttft_ms=max_ttft_ms,
+            max_tpot_ms=max_tpot_ms,
+        )
+        if json_out:
+            typer.echo(json.dumps(sla_rep.to_dict(), indent=2))
+            return
+        t = _tbl(
+            f"Serving SLA Sweep ({sla_rep.model_name} | {sla_rep.tp}x {sla_rep.gpu_key.upper()} | "
+            f"{sla_rep.dtype.upper()} / KV {sla_rep.kv_dtype.upper()} | OOM cliff={sla_rep.max_concurrent_before_oom})"
+        )
+        t.add_column("CONC", justify="right")
+        t.add_column("VRAM", justify="right")
+        t.add_column("TTFT", justify="right")
+        t.add_column("TPOT", justify="right")
+        t.add_column("TOK/S/USR", justify="right")
+        t.add_column("$/1M OUT", justify="right")
+        t.add_column("SLA")
+        for p in sla_rep.sweep:
+            sla_tag = "[green]PASS[/green]" if p.sla_met else ("[red]OOM[/red]" if not p.fits_kv_cache else "[yellow]MISS[/yellow]")
+            t.add_row(
+                str(p.concurrency),
+                f"{p.total_vram_gb:.1f} GB",
+                f"{p.ttft_ms:,.0f} ms",
+                f"{p.tpot_ms:.1f} ms",
+                f"{p.tok_s_per_user:.1f}",
+                f"${p.cost_per_1m_output_tokens_usd:.3f}",
+                sla_tag,
+            )
+        console.print(t)
+        console.print(f"[bold]verdict:[/bold] {sla_rep.verdict}")
+        return
     if translate_proxy is not None:
         tr = translate_proxy_to_judge(translate_proxy)
         if json_out:

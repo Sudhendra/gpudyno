@@ -45,7 +45,7 @@ def test_openapi_paths_match_live_api_server():
         assert f"  {route}:" in spec_text, f"API route {route} missing from docs/openapi.yaml"
 
     # Every GET route documented must respond 200
-    for get_route in ("/health", "/v1/hardware", "/v1/models"):
+    for get_route in ("/health", "/v1/hardware", "/v1/models", "/v1/packs"):
         assert f"  {get_route}:" in spec_text
         code, _ = dispatch_http_request("GET", get_route)
         assert code == 200
@@ -56,7 +56,7 @@ def test_openapi_paths_match_live_api_server():
 
         parsed = yaml.safe_load(spec_text)
         assert parsed["openapi"] == "3.1.0"
-        assert len(parsed["paths"]) == len(POST_ROUTES) + 3
+        assert len(parsed["paths"]) == len(POST_ROUTES) + 4
     except ImportError:
         pass
 

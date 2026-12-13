@@ -25,10 +25,12 @@ Renting an H200 SXM node just to find a shape mismatch, an OOM, an unfused eleme
 | `gpudyno dryrun model.py [--backward]` | Traces unmodified PyTorch scripts on CPU via `FakeTensorMode`. Catches shape and dtype crashes, estimates peak VRAM and OOM risk, predicts H200 step latency with a 95% confidence interval, and flags unfused chains. |
 | `gpudyno sol model.py` | Reports `% of Speed-of-Light` headroom, recoverable microseconds, fusion wins, and a `stop_optimizing` flag so developers and coding agents know when to stop tuning. |
 | `gpudyno diff a.py b.py` | Compares two variants on CPU using a 6% H200 hardware noise floor (deltas inside hardware jitter return `ABSTAIN`), checks VRAM/OOM regressions, estimates monthly fleet cost impact, and renders a GitHub PR comment. |
-| `gpudyno mcp` | Runs a JSON-RPC 2.0 MCP server over stdio (8 read-only tools, 2 resources, isolated stdout) for Claude Code, Cursor, Codex, and custom agent loops. |
+| `gpudyno advise model.py` | Evaluates any PyTorch/Triton/CUDA file across B200, H200, H100, A100, and L40S on CPU, computing VRAM fit, step latency, `$/1M steps`, and the cost/latency Pareto frontier. |
+| `gpudyno serve --model llama-3-70b` | Models continuous-batching vLLM/SGLang serving SLAs: PagedAttention KV-cache OOM cliff, chunked-prefill TTFT, decode TPOT, `tok/s/user`, and `$/1M output tokens` across concurrency sweeps. |
+| `gpudyno mcp` | Runs a JSON-RPC 2.0 MCP server over stdio or remote Streamable HTTP (10 read-only tools, 3 resources, isolated stdout) for Claude Code, Cursor, Codex, and custom agent loops. |
 | `gpudyno predict kernel k.cu` / `rank` | Parses `ptxas -v` register/SMEM/spill output, Hopper SM90A warp occupancy, WGMMA/TMA instructions, and Triton `@triton.autotune` configs to rank kernel variants. |
 | `gpudyno size --model llama-3-70b` | Compares H200, H100, A100, and L40S for VRAM fit (weights + KV cache), TTFT, tokens/sec/user, hourly rate, and `$/1M tokens`. |
-| `verify_h200.py --soak 60` + `certify` | Runs a 60-second bare-metal thermal soak with 20 Hz NVML telemetry, ECC SBE/DBE deltas, PCIe H2D/D2H, and local NVMe checks, then issues a signed `PASS / DEGRADED / LEMON` receipt. |
+| `gpudyno packs` / `scripts/verify_gpu.py` | Lists stack-versioned calibration packs (`bare_metal_blind_validated` vs `analytical_pending_calibration`) and runs a generalized multi-GPU bare-metal soak + SHA-256 certifier (`PASS / DEGRADED / LEMON`). |
 
 ---
 
@@ -37,7 +39,7 @@ Renting an H200 SXM node just to find a shape mismatch, an OOM, an unfused eleme
 Requires Python 3.11+. No CUDA toolkit or local GPU needed.
 
 ```bash
-# Run without cloning (once v0.2.0 is live on PyPI)
+# Run without cloning
 uvx gpudyno dryrun model.py
 
 # Or install with CPU-only PyTorch for FakeTensor tracing
@@ -60,7 +62,9 @@ Try the included examples on your CPU:
 gpudyno dryrun examples/sample_transformer_block.py
 gpudyno sol examples/sample_unfused_block.py
 gpudyno diff examples/sample_transformer_block.py examples/sample_unfused_block.py
-gpudyno size --model llama-3-70b --dtype fp8 --users 8
+gpudyno advise examples/sample_transformer_block.py
+gpudyno serve --model llama-3-70b --gpu h200 --dtype fp8
+gpudyno packs
 gpudyno predict kernel examples/sample_triton_gemm.py
 ```
 
@@ -116,7 +120,7 @@ claude mcp add gpudyno -- uvx gpudyno mcp
 gpudyno mcp --print-config
 ```
 
-Exposed tools: `dryrun_script`, `sol_headroom`, `diff_variants`, `predict_op`, `analyze_kernel`, `rank_kernels`, `size_workload`, and `certify_receipt`.
+Exposed tools (10): `dryrun_script`, `sol_headroom`, `diff_variants`, `advise_workload`, `serve_sla`, `predict_op`, `analyze_kernel`, `rank_kernels`, `size_workload`, and `certify_receipt`. Resources (3): `gpudyno://hardware/specs`, `gpudyno://models/catalog`, and `gpudyno://calibration/packs`.
 
 [![Glama MCP Server](https://glama.ai/mcp/servers/Sudhendra/gpudyno/badges/score.svg)](https://glama.ai/mcp/servers/Sudhendra/gpudyno) [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/sudhendra/gpudyno) [![mcptry](https://mcptry.com/badge/io.github.Sudhendra/gpudyno)](https://mcptry.com/servers/io.github.Sudhendra/gpudyno)
 

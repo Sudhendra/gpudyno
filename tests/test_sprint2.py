@@ -1,0 +1,260 @@
+"""Tests for Sprint 2 features and critical audit fixes.
+
+Covers:
+1. Multi-GPU TDP / clock scaling invariance (H200 unchanged, B200/A100/L40S accurate at native TDP).
+2. FakeTensorMode VRAM determinism and multi-threaded concurrent trace safety under TRACE_LOCK.
+3. Cross-GPU Cost/Latency Pareto Advisor (`gpudyno advise`, `/v1/advise`, MCP `advise_workload`).
+4. Serving Simulator v2 SLA Envelope (`gpudyno serve --model`, `/v1/serve`, MCP `serve_sla`).
+5. Stack-versioned Calibration Packs (`gpudyno packs`, `/v1/packs`, MCP resource).
+6. MCP `prompts/list` clean response and public HTTP `allow_local_paths=False` security guard.
+7. Generalized `scripts/verify_gpu.py` syntax & CPU-only helper checks (no real GPU required).
+"""
+
+from __future__ import annotations
+
+import ast
+import concurrent.futures
+import importlib.util
+import json
+from pathlib import Path
+
+from typer.testing import CliRunner
+
+from gpudyno.advise import advise_file
+from gpudyno.analytical import simulate_gemm
+from gpudyno.api_server import dispatch_http_request
+from gpudyno.calibration_packs import get_calibration_pack, list_calibration_packs, summarize_receipt_as_pack
+from gpudyno.cli import app
+from gpudyno.dryrun import dryrun_file
+from gpudyno.hardware import A100_SXM, B200_SXM, H100_SXM, H200_SXM, L40S_PCIE, SPECS
+from gpudyno.mcp_server import GpudynoMCPServer
+from gpudyno.serving_sim import simulate_llm_serving_sla
+from gpudyno.sol import sol_headroom_file
+from gpudyno.tracer import torch_available
+
+runner = CliRunner()
+
+
+def test_multi_gpu_tdp_clock_scaling_and_b200_spec():
+    assert "b200" in SPECS
+    assert B200_SXM.hbm_capacity_gb == 180.0
+    assert B200_SXM.tdp_watts == 1000.0
+    assert H200_SXM.calibration_status == "bare_metal_blind_validated"
+    assert B200_SXM.calibration_status == "analytical_pending_calibration"
+
+    # H200 default (power_limit_w=None) must be bit-for-bit identical to power_limit_w=700.0
+    h200_default = simulate_gemm(m=4096, n=4096, k=4096, dtype="bf16", hw=H200_SXM)
+    h200_700 = simulate_gemm(m=4096, n=4096, k=4096, dtype="bf16", hw=H200_SXM, power_limit_w=700.0)
+    assert h200_default.predicted_us == h200_700.predicted_us
+
+    # At native TDP, each GPU must NOT emit a spurious power-cap note
+    for hw in (B200_SXM, H200_SXM, H100_SXM, A100_SXM, L40S_PCIE):
+        res = simulate_gemm(m=4096, n=4096, k=4096, dtype="bf16", hw=hw)
+        assert not any("Power-capped" in n for n in res.warnings), f"Spurious power cap note on {hw.name}"
+        assert hw.effective_clock_mhz() <= hw.max_sm_clock_mhz
+        assert hw.effective_clock_mhz() >= hw.base_sm_clock_mhz * 0.9
+
+    # B200 at 1000W native TDP must be strictly faster than H200 at 700W on compute-bound GEMM
+    b200_gemm = simulate_gemm(m=4096, n=4096, k=4096, dtype="bf16", hw=B200_SXM)
+    a100_gemm = simulate_gemm(m=4096, n=4096, k=4096, dtype="bf16", hw=A100_SXM)
+    assert b200_gemm.predicted_us < h200_default.predicted_us < a100_gemm.predicted_us
+
+
+def test_faketensor_vram_determinism_and_concurrent_thread_safety():
+    if not torch_available():
+        return
+    target = Path("examples/sample_transformer_block.py")
+    if not target.exists():
+        return
+
+    # Repeated single-thread runs must produce identical VRAM (no id(storage) GC reuse drift)
+    vrams = [dryrun_file(target, dtype="bf16").vram_gb for _ in range(4)]
+    assert len(set(vrams)) == 1, f"Non-deterministic VRAM across runs: {vrams}"
+
+    # Concurrent threads hitting dryrun + sol simultaneously (simulates ThreadingHTTPServer Promise.all)
+    def _worker(idx: int) -> tuple[str, float, float]:
+        if idx % 2 == 0:
+            r = dryrun_file(target, dtype="bf16", hw=H200_SXM)
+            return r.status, r.vram_gb, r.total_us
+        s = sol_headroom_file(target, dtype="bf16", hw=B200_SXM)
+        return s.status, vrams[0], s.total_predicted_us
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_worker, range(12)))
+
+    for status, vram, total_us in results:
+        assert status == "OK"
+        assert vram == vrams[0]
+        assert total_us > 0
+
+
+def test_cross_gpu_advise_cli_api_and_mcp():
+    target = Path("examples/sample_transformer_block.py")
+    if not target.exists():
+        return
+
+    rep_cost = advise_file(target, dtype="bf16", optimize="cost")
+    assert rep_cost.status == "OK"
+    assert len(rep_cost.options) == 5
+    assert rep_cost.recommended_gpu in SPECS
+    assert len(rep_cost.pareto_gpus) >= 1
+    assert any("Calibration note" in n for n in rep_cost.notes)
+
+    rep_lat = advise_file(target, dtype="bf16", optimize="latency")
+    assert rep_lat.recommended_gpu == "b200"
+
+    # Tight SLA cap forces fallback verdict cleanly
+    rep_sla = advise_file(target, dtype="bf16", max_latency_ms=0.0001)
+    assert "No GPU met all SLA constraints" in rep_sla.verdict
+
+    # Crash script returns CRASH_DETECTED cleanly
+    buggy = Path("examples/sample_buggy_block.py")
+    if torch_available() and buggy.exists():
+        rep_bug = advise_file(buggy, dtype="bf16")
+        assert rep_bug.status == "CRASH_DETECTED"
+        assert rep_bug.crash is not None
+
+    # CLI test
+    r_cli = runner.invoke(app, ["advise", str(target), "--json"])
+    assert r_cli.exit_code == 0
+    cli_data = json.loads(r_cli.stdout)
+    assert cli_data["status"] == "OK" and len(cli_data["options"]) == 5
+
+    # HTTP API test
+    code_str = target.read_text(encoding="utf-8")
+    st, api_data = dispatch_http_request("POST", "/v1/advise", {"code": code_str, "optimize": "latency"})
+    assert st == 200 and api_data["recommended_gpu"] == "b200"
+
+    # MCP test
+    srv = GpudynoMCPServer(remote=True)
+    mcp_res = srv.handle_message({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "tools/call",
+        "params": {"name": "advise_workload", "arguments": {"code": code_str, "optimize": "cost"}},
+    })
+    assert mcp_res is not None
+    assert mcp_res["result"]["isError"] is False
+    assert len(mcp_res["result"]["structuredContent"]["options"]) == 5
+
+
+def test_serving_sla_v2_cli_api_and_mcp():
+    # Llama-3 70B FP8 on 1x H200 fits with positive KV budget
+    rep = simulate_llm_serving_sla(
+        model_name="llama-3-70b",
+        gpu_key="h200",
+        tp=1,
+        dtype="fp8",
+        kv_dtype="fp8",
+        prompt_len=4096,
+        output_len=512,
+        concurrencies=(1, 4, 8, 16, 32, 64),
+    )
+    assert rep.max_concurrent_before_oom > 0
+    assert rep.sweep[0].fits_kv_cache is True
+    # TTFT and TPOT must be monotonically non-decreasing with concurrency
+    ttfts = [p.ttft_ms for p in rep.sweep]
+    tpots = [p.tpot_ms for p in rep.sweep]
+    assert ttfts == sorted(ttfts)
+    assert tpots == sorted(tpots)
+
+    # Llama-3 70B BF16 (~141 GB weights) on 1x H100 (80 GB) must report OOM with honest usable capacity
+    oom = simulate_llm_serving_sla(model_name="llama-3-70b", gpu_key="h100", tp=1, dtype="bf16")
+    assert oom.max_concurrent_before_oom == 0
+    assert "OOM:" in oom.verdict
+    assert oom.to_dict()["memory_gb"]["total_capacity"] < 80.0
+
+    # TP=2 on H100 makes 70B FP8 fit cleanly
+    tp2 = simulate_llm_serving_sla(model_name="llama-3-70b", gpu_key="h100", tp=2, dtype="fp8")
+    assert tp2.max_concurrent_before_oom > 0
+
+    # CLI test
+    r_cli = runner.invoke(app, ["serve", "--model", "llama-3-70b", "--gpu", "h200", "--dtype", "fp8", "--json"])
+    assert r_cli.exit_code == 0
+    cli_data = json.loads(r_cli.stdout)
+    assert cli_data["max_concurrent_before_oom"] > 0
+
+    # HTTP API test
+    st, api_data = dispatch_http_request(
+        "POST", "/v1/serve", {"model": "llama-3-8b", "gpu": "b200", "dtype": "bf16"}
+    )
+    assert st == 200 and api_data["gpu_key"] == "b200" and api_data["max_sla_concurrency"] > 0
+
+    # MCP test
+    srv = GpudynoMCPServer(remote=True)
+    mcp_res = srv.handle_message({
+        "jsonrpc": "2.0",
+        "id": 92,
+        "method": "tools/call",
+        "params": {"name": "serve_sla", "arguments": {"model": "llama-3-70b", "gpu": "h200", "dtype": "fp8"}},
+    })
+    assert mcp_res is not None and mcp_res["result"]["isError"] is False
+    assert mcp_res["result"]["structuredContent"]["max_concurrent_before_oom"] > 0
+
+
+def test_calibration_packs_prompts_list_and_public_path_guard():
+    packs = list_calibration_packs()
+    assert len(packs) == 5
+    h200_pack = get_calibration_pack("h200")
+    assert h200_pack.status == "bare_metal_blind_validated"
+    assert h200_pack.validated_mape_pct == 5.03
+
+    real_receipt = Path("data/real_h200_runpod.json")
+    if real_receipt.exists():
+        summary = summarize_receipt_as_pack(real_receipt, gpu_key="h200")
+        assert summary["sample_count"] > 0
+        assert summary["driver_version"] != "unknown"
+
+    # CLI packs
+    r_cli = runner.invoke(app, ["packs", "--json"])
+    assert r_cli.exit_code == 0
+    assert len(json.loads(r_cli.stdout)["packs"]) == 5
+
+    # GET /v1/packs
+    st, data = dispatch_http_request("GET", "/v1/packs")
+    assert st == 200 and len(data["packs"]) == 5
+
+    # MCP prompts/list must succeed with empty list (no Method not found error for crawlers/clients)
+    srv = GpudynoMCPServer(remote=True)
+    p_res = srv.handle_message({"jsonrpc": "2.0", "id": 93, "method": "prompts/list"})
+    assert p_res == {"jsonrpc": "2.0", "id": 93, "result": {"prompts": []}}
+
+    # MCP resource gpudyno://calibration/packs
+    r_res = srv.handle_message({
+        "jsonrpc": "2.0",
+        "id": 94,
+        "method": "resources/read",
+        "params": {"uri": "gpudyno://calibration/packs"},
+    })
+    assert r_res is not None
+    parsed_packs = json.loads(r_res["result"]["contents"][0]["text"])
+    assert len(parsed_packs) == 5
+
+    # Public HTTP router must reject server filesystem path arguments when allow_local_paths=False
+    st_sec, sec_body = dispatch_http_request(
+        "POST", "/v1/dryrun", {"file_path": "/etc/passwd"}, allow_local_paths=False
+    )
+    assert st_sec == 400 and sec_body["error"] == "RemotePathNotAllowed"
+
+
+def test_verify_gpu_script_cpu_helpers_and_syntax():
+    script_path = Path("scripts/verify_gpu.py")
+    assert script_path.exists()
+    src = script_path.read_text(encoding="utf-8")
+    assert "\u2014" not in src
+    ast.parse(src)
+
+    spec = importlib.util.spec_from_file_location("verify_gpu_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod._detect_gpu_key("NVIDIA B200 SXM") == "b200"
+    assert mod._detect_gpu_key("NVIDIA H200") == "h200"
+    assert mod._detect_gpu_key("NVIDIA H100 80GB HBM3") == "h100"
+    assert mod._detect_gpu_key("NVIDIA A100-SXM4-80GB") == "a100"
+    assert mod._detect_gpu_key("NVIDIA L40S") == "l40s"
+
+    d1 = mod._canonical_digest({"a": 1, "b": [2, 3], "receipt_sha256": "ignored"})
+    d2 = mod._canonical_digest({"b": [2, 3], "a": 1})
+    assert d1 == d2 and len(d1) == 64
