@@ -60,6 +60,9 @@ POST_ROUTES = {
     "/v1/certify": _tool_certify_receipt,
 }
 
+# Routes that invoke PyTorch FakeTensorMode monkeypatching and require TRACE_LOCK
+TRACE_ROUTES = {"/v1/dryrun", "/v1/sol", "/v1/diff", "/v1/advise"}
+
 
 def _repo_root() -> Path:
     # src/gpudyno/api_server.py -> repo root is 2 parents up from src/
@@ -196,7 +199,10 @@ def dispatch_http_request(
                     ),
                 }
         try:
-            with TRACE_LOCK, contextlib.redirect_stdout(io.StringIO()):
+            if clean_path in TRACE_ROUTES:
+                with TRACE_LOCK, contextlib.redirect_stdout(io.StringIO()):
+                    res = handler(req_body)
+            else:
                 res = handler(req_body)
             return HTTPStatus.OK, res
         except (ValueError, KeyError, FileNotFoundError) as exc:
@@ -408,6 +414,20 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
         return
 
 
+def _prewarm_torch_async() -> None:
+    """Pre-import torch in the background on server start so the first /v1/dryrun avoids a 5s cold import."""
+    import threading
+
+    def _load() -> None:
+        try:
+            with TRACE_LOCK:
+                import torch  # noqa: F401
+        except Exception:
+            pass
+
+    threading.Thread(target=_load, daemon=True).start()
+
+
 def create_http_server(
     host: str = "127.0.0.1",
     port: int = 8787,
@@ -423,4 +443,5 @@ def create_http_server(
     _BoundHandler.allow_local_paths = (
         host in ("127.0.0.1", "localhost", "::1") if allow_local_paths is None else allow_local_paths
     )
+    _prewarm_torch_async()
     return ThreadingHTTPServer((host, port), _BoundHandler)
