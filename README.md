@@ -116,9 +116,11 @@ claude mcp add gpudyno -- uvx gpudyno mcp
 gpudyno mcp --print-config
 ```
 
-Exposed read-only tools: `dryrun_script`, `sol_headroom`, `diff_variants`, `predict_op`, `analyze_kernel`, `rank_kernels`, `size_workload`, and `certify_receipt`.
+Exposed tools: `dryrun_script`, `sol_headroom`, `diff_variants`, `predict_op`, `analyze_kernel`, `rank_kernels`, `size_workload`, and `certify_receipt`.
 
-Browse the MCP server tools and quality score on [Glama](https://glama.ai/mcp/servers/Sudhendra/gpudyno) or test it in the [Glama MCP Inspector](https://glama.ai/mcp/inspector).
+[![Glama MCP Server](https://glama.ai/mcp/servers/Sudhendra/gpudyno/badges/score.svg)](https://glama.ai/mcp/servers/Sudhendra/gpudyno) [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/sudhendra/gpudyno) [![mcptry](https://mcptry.com/badge/io.github.Sudhendra/gpudyno)](https://mcptry.com/servers/io.github.Sudhendra/gpudyno)
+
+Browse tools and inspect the server online via [Glama](https://glama.ai/mcp/servers/Sudhendra/gpudyno) or the [Glama MCP Inspector](https://glama.ai/mcp/inspector).
 
 ---
 
