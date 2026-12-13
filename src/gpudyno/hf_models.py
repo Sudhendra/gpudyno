@@ -156,15 +156,45 @@ def fetch_hf_model_spec(model_id: str, timeout_s: float = 6.0) -> "ModelSpec":
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             cfg = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
+        if exc.code in (401, 403, 404):
+            # HuggingFace returns HTTP 401 for BOTH gated repos AND nonexistent/partial repo IDs.
+            # Probe the lightweight public model info/search API to give an accurate, helpful error.
+            is_gated = False
+            try:
+                info_req = urllib.request.Request(
+                    f"https://huggingface.co/api/models/{raw_id}",
+                    headers={"User-Agent": "gpudyno/0.4.0", "Accept": "application/json"},
+                )
+                with urllib.request.urlopen(info_req, timeout=3.0) as ir:
+                    info = json.loads(ir.read().decode("utf-8"))
+                    is_gated = bool(info.get("gated"))
+            except Exception:
+                pass
+
+            if is_gated:
+                raise ValueError(
+                    f"HuggingFace repo '{raw_id}' is gated (requires HF_TOKEN). "
+                    "Set HF_TOKEN in your environment or use a non-gated mirror or built-in alias (e.g. llama-3.3-70b)."
+                ) from exc
+
+            suggestions: list[str] = []
+            try:
+                import urllib.parse
+
+                sq = urllib.parse.urlencode({"search": raw_id, "sort": "downloads", "direction": "-1", "limit": 3})
+                sreq = urllib.request.Request(
+                    f"https://huggingface.co/api/models?{sq}",
+                    headers={"User-Agent": "gpudyno/0.4.0", "Accept": "application/json"},
+                )
+                with urllib.request.urlopen(sreq, timeout=3.0) as sr:
+                    items = json.loads(sr.read().decode("utf-8"))
+                    suggestions = [str(it["id"]) for it in items if isinstance(it, dict) and it.get("id")]
+            except Exception:
+                pass
+
+            hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else " Check the full org/model spelling."
             raise ValueError(
-                f"HuggingFace repo '{raw_id}' is gated (HTTP {exc.code}). "
-                "Set HF_TOKEN in your environment or use a built-in model alias (e.g. llama-3-70b)."
-            ) from exc
-        if exc.code == 404:
-            raise ValueError(
-                f"Could not find config.json at HuggingFace repo '{raw_id}' (HTTP 404). "
-                "Check the org/model spelling or pass a local config.json path."
+                f"HuggingFace repo '{raw_id}' not found (or private/missing config.json).{hint}"
             ) from exc
         raise ValueError(f"HuggingFace Hub returned HTTP {exc.code} for '{raw_id}'.") from exc
     except Exception as exc:
