@@ -10,7 +10,7 @@ WORKDIR /app
 RUN pip install --upgrade pip && \
     pip install --index-url https://download.pytorch.org/whl/cpu torch
 
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml README.md LICENSE AGENTS.md SKILL.md ./
 COPY src ./src
 COPY web ./web
 COPY docs ./docs

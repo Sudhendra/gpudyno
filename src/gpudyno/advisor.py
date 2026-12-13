@@ -38,17 +38,27 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
     "mistral-24b": ModelSpec("Mistral Small 24B", 24.0, 24.0, 40, 5120, 32768, 32, 8, 128),
     "gemma-2-27b": ModelSpec("Gemma-2 27B", 27.0, 27.0, 46, 4608, 36864, 32, 16, 128),
     "qwen-2.5-32b": ModelSpec("Qwen-2.5 32B", 32.5, 32.5, 64, 5120, 27648, 40, 8, 128),
+    "qwen-3-32b": ModelSpec("Qwen3 32B", 32.8, 32.8, 64, 5120, 25600, 64, 8, 128),
     "mixtral-8x7b": ModelSpec("Mixtral 8x7B (MoE)", 46.7, 12.9, 32, 4096, 14336, 32, 8, 128, is_moe=True),
     "llama-3-70b": ModelSpec("Llama-3 70B", 70.6, 70.6, 80, 8192, 28672, 64, 8, 128),
+    "llama-3.3-70b": ModelSpec("Llama-3.3 70B", 70.6, 70.6, 80, 8192, 28672, 64, 8, 128),
     "qwen-2.5-72b": ModelSpec("Qwen-2.5 72B", 72.7, 72.7, 80, 8192, 29568, 64, 8, 128),
+    "qwen-3-235b": ModelSpec("Qwen3 235B-A22B (MoE)", 235.0, 22.0, 94, 4096, 1536, 64, 4, 128, default_dtype="fp8", is_moe=True),
     "deepseek-v3": ModelSpec("DeepSeek-V3 671B (MoE)", 671.0, 37.0, 61, 7168, 2048, 128, 16, 128, default_dtype="fp8", is_moe=True),
+    "deepseek-r1": ModelSpec("DeepSeek-R1 671B (MoE)", 671.0, 37.0, 61, 7168, 2048, 128, 16, 128, default_dtype="fp8", is_moe=True),
 }
 
 
 def resolve_model(name: str, params_b: float | None = None) -> ModelSpec:
-    key = name.lower().strip()
+    raw = name.strip()
+    key = raw.lower()
     if key in MODEL_CATALOG:
         return MODEL_CATALOG[key]
+    # Live HuggingFace repo ID (`org/model` or `hf://org/model`) or local `config.json` path
+    if "/" in raw or raw.endswith(".json"):
+        from .hf_models import fetch_hf_model_spec
+
+        return fetch_hf_model_spec(raw)
     # Fuzzy prefix match
     for k, v in MODEL_CATALOG.items():
         if key in k or k in key:
@@ -149,7 +159,7 @@ def evaluate_workload_sizing(
     required_vram_gb = weights_gb + kv_cache_gb + overhead_gb
 
     options: list[GPUOptionEval] = []
-    for key in ("h200", "h100", "a100", "l40s"):
+    for key in ("b200", "h200", "h100", "a100", "l40s"):
         hw: H200Spec = SPECS[key]
         single_fits = required_vram_gb <= hw.hbm_capacity_gb * 0.92
         n_gpus = _min_tp_count(required_vram_gb, hw.hbm_capacity_gb)

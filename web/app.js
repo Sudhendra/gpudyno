@@ -199,14 +199,19 @@ function drawPackage() {
 }
 drawPackage();
 
-const commands = [ $("command").textContent, "claude mcp add --transport http gpudyno https://gpudyno.dev/mcp", "uses: Sudhendra/gpudyno@v0.2.0" ];
+const commands = [
+  $("command").textContent,
+  "claude mcp add --transport http gpudyno https://gpudyno.dev/mcp",
+  "npx skills add Sudhendra/gpudyno",
+  "uses: Sudhendra/gpudyno@v0.4.0",
+];
 const copyLabel = $("copy").querySelector("span");
 
 Array.from($("tabs").children).forEach((tab,i) => {
   tab.onclick = () => {
     for(const t of $("tabs").children) t.setAttribute("aria-pressed", String(t===tab));
     $("command").textContent = commands[i];
-    $("prompt").textContent = i===2 ? "-" : "$";
+    $("prompt").textContent = i===3 ? "-" : "$";
     copyLabel.textContent = "Copy";
   };
 });
@@ -271,7 +276,7 @@ function paint() {
   });
   $("paint").replaceChildren(frag);
   editor.onscroll();
-  $("back").disabled = $("dtype").disabled = isTriton();
+  $("back").disabled = $("dtype").disabled = $("adviseBtn").disabled = isTriton();
   $("runLabel").textContent = isTriton() ? "Analyze kernel" : "Run trace";
 }
 editor.onscroll = () => $("paint").scrollTo(editor.scrollLeft,editor.scrollTop);
@@ -322,6 +327,37 @@ function table(name, headers, rows) {
   }
   wrap.append(tbl);
   return wrap;
+}
+function mdTable(title, headers, rows, footer = "") {
+  const sep = headers.map((_, i) => i === 0 ? ":---" : "---:").join(" | ");
+  const lines = [
+    `### ${title}`,
+    `| ${headers.join(" | ")} |`,
+    `| ${sep} |`,
+    ...rows.map(r => `| ${r.join(" | ")} |`),
+  ];
+  if (footer) lines.push("", footer);
+  lines.push("", "_Predicted on CPU by [gpudyno.dev](https://gpudyno.dev)_");
+  return lines.join("\n");
+}
+function shareBar(title, mdText) {
+  const id = "md_" + Math.random().toString(36).slice(2, 8);
+  const header = make("div", "", "line");
+  const copy = make("button", "Copy Markdown", "secondary");
+  copy.type = "button";
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(mdText);
+      copy.textContent = "Copied";
+      $("copied").textContent = "Markdown copied to clipboard";
+      setTimeout(() => { copy.textContent = "Copy Markdown"; $("copied").textContent = ""; }, 1600);
+    } catch {
+      $("copied").textContent = "Clipboard unavailable";
+    }
+  };
+  header.append(make("strong", title), copy);
+  header.dataset.mdId = id;
+  return header;
 }
 const note = (text, warn=false) => make("p",text,warn ? "error" : "note");
 async function api(route, body, signal) {
@@ -405,8 +441,55 @@ function reportIssueLink(title, details, snippet) {
 
 const pretty = s => clean(s).toLowerCase().replaceAll("_"," ")
   .replace(/^./,c=>c.toUpperCase()).replace(/\b(ast|hbm|sm|l2|cuda|vram)\b/gi,c=>c.toUpperCase());
+let traceMode = "trace";
+$("adviseBtn").onclick = () => { traceMode = "advise"; $("trace").requestSubmit(); };
+$("trace").querySelector(".run").onclick = () => { traceMode = "trace"; };
+
 bind("trace",async signal => {
+  const modeNow = traceMode;
+  traceMode = "trace";
   const source = {code:editor.value,filename:PRESETS[value("preset")].filename,gpu:value("gpu")};
+  if (modeNow === "advise" && !isTriton()) {
+    const r = await api("advise",{code:source.code,filename:source.filename,dtype:value("dtype"),backward:$("back").checked,optimize:"cost"},signal);
+    if (r.crash || r.status === "CRASH_DETECTED") {
+      const detail = [r.crash?.type,r.crash?.message,r.crash?.location].filter(Boolean).join(" · ") || "CPU trace failed";
+      const box = note(detail,true);
+      box.append(" ",reportIssueLink("Advise crash: "+(r.crash?.type || "Error"),detail,source.code));
+      return {mode:"Crash detected",load:["Crash"],nodes:[box]};
+    }
+    const best = r.options.find(o => o.gpu_key === r.recommended_gpu) || r.options[0];
+    const rows = r.options.map(o => [[
+      o.min_gpus+"× "+o.gpu_key.toUpperCase(),
+      o.step_us.toLocaleString()+" µs",
+      o.overall_sol_pct+"%",
+      "$"+o.total_hourly_usd.toFixed(2),
+      "$"+o.cost_per_1m_steps_usd.toFixed(2),
+      o.pareto_optimal ? "Yes" : "No",
+      o.calibration_status === "bare_metal_blind_validated" ? "Blind-val" : "Calibrated"
+    ], o.gpu_key === r.recommended_gpu]);
+    const md = mdTable(
+      `5-GPU Pareto Advisor (${source.filename}, ${value("dtype").toUpperCase()})`,
+      ["GPU","Step","SOL","$/hr","$/1M steps","Pareto","Calibration"],
+      rows.map(([c]) => c),
+      `**Verdict:** ${r.verdict}`
+    );
+    return {
+      mode: "5-GPU Pareto · " + pretty(r.trace_mode),
+      load: ["Traced", [best.overall_sol_pct, null, null]],
+      nodes: [
+        metrics(
+          ["Best cost GPU", best.min_gpus+"× "+best.gpu_key.toUpperCase(), "$"+best.cost_per_1m_steps_usd.toFixed(2)+" / 1M steps"],
+          ["Step latency", best.step_us.toLocaleString()+" µs", best.steps_per_sec.toLocaleString()+" steps/s"],
+          ["Peak VRAM", r.vram_gb.toFixed(2)+" GB", best.fits_single_gpu ? "Fits 1 GPU" : "Needs "+best.min_gpus+"×"],
+          ["Pareto frontier", (r.pareto_gpus || []).map(g=>g.toUpperCase()).join(", "), r.savings_vs_h200_pct != null ? Math.round(r.savings_vs_h200_pct)+"% vs H200" : ""]
+        ),
+        note(r.verdict),
+        shareBar("5-GPU cost and latency comparison", md),
+        table("5-GPU Pareto advisor",["GPU","Step","SOL","$/hr","$/1M steps","Pareto","Calibration"],rows),
+        ...(r.notes || []).map(n => note(n))
+      ]
+    };
+  }
   if (isTriton()) {
     const ir = await api("kernel/analyze",{...source,run_ptxas:false},signal);
     const r = ir.resources, i = ir.instructions;
@@ -439,8 +522,17 @@ bind("trace",async signal => {
   if (d.trace_mode === "ast_fallback") nodes.push(note("Static AST estimate. Dynamic shapes and runtime errors may be missed."));
   if (s) nodes.push(note("SOL Oracle · "+s.agent_guidance));
   else nodes.push(note("SOL unavailable. "+oracle.reason.message,true));
-  if (ops.length) nodes.push(table("Traced operators",["Operator","Predicted","SOL","Bottleneck"],
-    ops.map(o=>[[o.label,o.predicted_us+" µs",o.sol_efficiency_pct+"%",pretty(o.bottleneck)]])));
+  if (ops.length) {
+    const opRows = ops.map(o=>[o.label,o.predicted_us+" µs",o.sol_efficiency_pct+"%",pretty(o.bottleneck)]);
+    const md = mdTable(
+      `gpudyno Trace (${source.filename} on ${source.gpu.toUpperCase()})`,
+      ["Operator","Predicted","SOL","Bottleneck"],
+      opRows,
+      `Step: **${d.total_us} µs** (95% CI ${d.ci_95_us.join(" to ")} µs) | VRAM: **${d.vram_gb.toFixed(2)} GB**`
+    );
+    nodes.push(shareBar("Traced operators", md));
+    nodes.push(table("Traced operators",["Operator","Predicted","SOL","Bottleneck"],opRows.map(c=>[c,false])));
+  }
   else nodes.push(note("No operators detected.",true));
   const total = ops.reduce((n,o)=>n+o.predicted_us,0);
   const weighted = metric => total ? ops.reduce((n,o)=>n+metric(o)*o.predicted_us,0)/total : null;
@@ -452,14 +544,69 @@ bind("trace",async signal => {
   return {mode:"CPU · "+pretty(d.trace_mode),nodes,load:[oom ? "OOM" : total ? "Traced" : "No ops",bars,ops]};
 });
 
+let sizeMode = "size";
+$("slaBtn").onclick = () => { sizeMode = "serve"; $("size").requestSubmit(); };
+$("size").querySelector(".run").onclick = () => { sizeMode = "size"; };
+
 bind("size",async signal => {
+  const modeNow = sizeMode;
+  sizeMode = "size";
+  if (modeNow === "serve") {
+    const targetGpu = value("gpu") || "h200";
+    const r = await api("serve",{
+      model: value("model"),
+      gpu: targetGpu,
+      dtype: value("precision"),
+      kv_dtype: value("precision") === "fp8" ? "fp8" : "bf16",
+      prompt_len: Math.min(num("context"), 32768),
+      output_len: 512,
+    }, signal);
+    const m = r.memory_gb;
+    const rows = r.sweep.map(p => [[
+      String(p.concurrency),
+      p.total_vram_gb.toFixed(1)+" GB",
+      Math.round(p.ttft_ms)+" ms",
+      p.tpot_ms.toFixed(1)+" ms",
+      p.tok_s_per_user.toFixed(1),
+      "$"+p.cost_per_1m_output_tokens_usd.toFixed(3),
+      !p.fits_kv_cache ? "OOM" : (p.sla_met ? "PASS" : "MISS")
+    ], p.sla_met && p.concurrency === r.max_sla_concurrency]);
+    const md = mdTable(
+      `Serving SLA Sweep (${r.model} on ${r.tp}× ${r.gpu_key.toUpperCase()}, ${r.dtype.toUpperCase()})`,
+      ["Conc","VRAM","TTFT","TPOT","Tok/s/usr","$/1M out","SLA"],
+      rows.map(([c]) => c),
+      `**Verdict:** ${r.verdict}`
+    );
+    return {
+      mode: "Serving SLA · " + r.gpu_key.toUpperCase(),
+      nodes: [
+        metrics(
+          ["KV OOM cliff", r.max_concurrent_before_oom+" users", m.available_kv+" GB KV free"],
+          ["Max SLA users", r.max_sla_concurrency+" users", "TTFT <= 1s · TPOT <= 50ms"],
+          ["Weights VRAM", m.weights+" GB", m.kv_per_request+" GB KV / req"],
+          ["Hourly rate", "$"+r.total_hourly_usd.toFixed(2)+"/hr", r.tp+"× "+r.gpu_key.toUpperCase()]
+        ),
+        note(r.verdict, r.max_concurrent_before_oom === 0),
+        shareBar("Continuous-batching concurrency sweep ("+r.gpu_key.toUpperCase()+")", md),
+        table("Serving SLA sweep",["Conc","VRAM","TTFT","TPOT","Tok/s/usr","$/1M out","SLA"],rows),
+        ...(r.notes || []).map(n => note(n))
+      ]
+    };
+  }
   const r = await api("size",{model:value("model"),dtype:value("precision"),users:num("users"),context_len:num("context"),hours:num("hours")},signal);
   const m = r.memory_gb;
+  const rows = r.options.map(o=>[[o.gpu_count+"× "+o.gpu_key.toUpperCase()+" · "+o.total_vram_gb+" GB",o.single_gpu_fits?"Yes":"No",o.tok_s_per_user,Math.round(o.ttft_ms)+" ms","$"+o.cost_per_hr.toFixed(2),"$"+o.cost_per_1m_tokens.toFixed(3)],o.gpu_key === (r.recommended?.gpu_key || r.recommended)]);
+  const md = mdTable(
+    `5-GPU Sizing (${r.model}, ${r.dtype.toUpperCase()}, ${r.users} users @ ${r.context_len} ctx)`,
+    ["Configuration","Fits 1 GPU","Tok/s/user","TTFT","$/hr","$/1M tok"],
+    rows.map(([c]) => c),
+    `**Recommendation:** ${r.verdict}`
+  );
   return {nodes:[
     metrics(["VRAM required",m.total_required+" GB"],["Weights",m.weights+" GB"],["KV cache",m.kv_cache+" GB"],["Overhead",(m.overhead ?? (m.total_required-m.weights-m.kv_cache).toFixed(1))+" GB"]),
     note(r.verdict),
-    table("Fleet configurations",["Configuration","Fits one","Tok/s/user","TTFT","$/hr","$/1M tok"],
-      r.options.map(o=>[[o.gpu_count+"× "+o.gpu_key.toUpperCase()+" · "+o.total_vram_gb+" GB",o.single_gpu_fits?"Yes":"No",o.tok_s_per_user,Math.round(o.ttft_ms)+" ms",o.cost_per_hr.toFixed(2),o.cost_per_1m_tokens.toFixed(3)],o.gpu_key === (r.recommended?.gpu_key || r.recommended)]))
+    shareBar("5-GPU fleet comparison", md),
+    table("Fleet configurations",["Configuration","Fits one","Tok/s/user","TTFT","$/hr","$/1M tok"],rows)
   ]};
 });
 const signed = n => (n>=0?"+":"")+n;

@@ -484,11 +484,35 @@ def _infer_module_input_shape(
     return (int(batch), hidden)
 
 
+def parse_input_shapes(shape_spec: str, torch_mod: Any, default_dtype: Any, requires_grad: bool = False) -> list[Any]:
+    """Parse `--shape` string like '4,512,4096' or '4,512:int64;4,512,4096' into FakeTensors."""
+    tensors: list[Any] = []
+    for part in [s.strip() for s in shape_spec.split(";") if s.strip()]:
+        dtype_tag: str | None = None
+        if ":" in part:
+            part, dtype_tag = part.split(":", 1)
+            dtype_tag = dtype_tag.strip().lower()
+        dims_raw = part.replace("x", ",").replace("X", ",").strip("()[] ")
+        dims = tuple(int(d.strip()) for d in dims_raw.split(",") if d.strip())
+        if not dims or any(d <= 0 for d in dims):
+            raise ValueError(f"Invalid --shape dimension spec '{part}'. Example: '4,512,4096' or '4,512:int64'.")
+        if dtype_tag in ("int", "int64", "long", "int32", "i64", "i32"):
+            dt = torch_mod.int32 if dtype_tag in ("int32", "i32") else torch_mod.long
+            tensors.append(torch_mod.randint(0, 1024, dims, device="cpu", dtype=dt))
+        else:
+            dt = _torch_dtype_from_str(torch_mod, dtype_tag) if dtype_tag else default_dtype
+            tensors.append(torch_mod.randn(*dims, device="cpu", dtype=dt, requires_grad=requires_grad))
+    if not tensors:
+        raise ValueError(f"Empty --shape spec '{shape_spec}'.")
+    return tensors
+
+
 def trace_pytorch_file(
     file_path: Path | str,
     dtype: str = "bf16",
     batch_override: int | None = None,
     seq_override: int | None = None,
+    input_shape: str | None = None,
     backward: bool = False,
     entry: str | None = None,
     use_graph: bool = True,
@@ -865,7 +889,12 @@ def trace_pytorch_file(
                                 _tensor_nbytes(b) for b in model.buffers()
                             )
 
-                            if callable(ns.get("get_inputs")):
+                            if input_shape:
+                                inputs = parse_input_shapes(input_shape, torch, target_dtype, requires_grad=backward)
+                                shp_desc = ", ".join(str(tuple(t.shape)) for t in inputs)
+                                entry_used = f"{target_cls.__name__}.forward(--shape {shp_desc})"
+                                notes.append(f"Using explicit --shape {input_shape} ({dtype}).")
+                            elif callable(ns.get("get_inputs")):
                                 raw_in = ns["get_inputs"]()
                                 inputs = raw_in if isinstance(raw_in, (tuple, list)) else [raw_in]
                                 moved_inputs = []
@@ -879,10 +908,25 @@ def trace_pytorch_file(
                                 inputs = moved_inputs
                                 entry_used = f"{target_cls.__name__}.forward(*get_inputs())"
                             else:
-                                shp = _infer_module_input_shape(target_cls, model, ns, batch_override, seq_override)
-                                inputs = [torch.randn(*shp, device="cpu", dtype=target_dtype, requires_grad=backward)]
-                                entry_used = f"{target_cls.__name__}.forward(randn{shp})"
-                                notes.append(f"Synthesized fake input {shp} ({dtype}); define get_inputs() for exact inputs.")
+                                # Detect if first submodule is an Embedding (expects integer token IDs!)
+                                first_emb = next((m for m in model.modules() if isinstance(m, nn.Embedding)), None)
+                                first_lin = next((m for m in model.modules() if isinstance(m, nn.Linear)), None)
+                                is_emb_first = first_emb is not None and (
+                                    first_lin is None
+                                    or list(model.modules()).index(first_emb) < list(model.modules()).index(first_lin)
+                                )
+                                if is_emb_first and first_emb is not None:
+                                    b_in = int(batch_override or ns.get("BATCH") or ns.get("BATCH_SIZE") or 4)
+                                    s_in = int(seq_override or ns.get("SEQ") or ns.get("SEQ_LEN") or 512)
+                                    vocab_hi = max(2, min(int(first_emb.num_embeddings), 1024))
+                                    inputs = [torch.randint(0, vocab_hi, (b_in, s_in), device="cpu", dtype=torch.long)]
+                                    entry_used = f"{target_cls.__name__}.forward(randint({b_in}, {s_in}))"
+                                    notes.append(f"Detected nn.Embedding entry; synthesized int64 token IDs ({b_in}, {s_in}). Pass --shape to override.")
+                                else:
+                                    shp = _infer_module_input_shape(target_cls, model, ns, batch_override, seq_override)
+                                    inputs = [torch.randn(*shp, device="cpu", dtype=target_dtype, requires_grad=backward)]
+                                    entry_used = f"{target_cls.__name__}.forward(randn{shp})"
+                                    notes.append(f"Synthesized fake input {shp} ({dtype}); pass --shape or define get_inputs() for exact inputs.")
 
                             if backward:
                                 for inp in inputs:

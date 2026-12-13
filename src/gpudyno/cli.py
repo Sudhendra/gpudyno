@@ -48,6 +48,7 @@ from .mcp_server import GpudynoMCPServer, get_client_config_snippets
 from .ranker import evaluate_phase5_gate, evaluate_same_shape_ranking, kendall_tau_b, rank_source_files
 from .serving_sim import ServingSimConfig, simulate_llm_serving_sla, simulate_serving_8xh200, translate_proxy_to_judge
 from .sol import sol_headroom_file
+from .wrap import wrap_python_command
 from .verifier import certify_receipt, compare_against_receipt, write_verify_script
 
 app = typer.Typer(
@@ -162,8 +163,10 @@ def cmd_size(
 def cmd_dryrun(
     file: Path = typer.Argument(..., exists=True, help="Path to .py (PyTorch/Triton) or .cu/.ptx file"),
     dtype: str = typer.Option("bf16", "--dtype"),
+    gpu: str = typer.Option("h200", "--gpu", help="Target GPU SKU (b200, h200, h100, a100, l40s)"),
     batch: Optional[int] = typer.Option(None, "--batch", "-b"),
     seq: Optional[int] = typer.Option(None, "--seq"),
+    shape: Optional[str] = typer.Option(None, "--shape", help="Explicit input tensor shape, e.g. '4,512,4096' or '4,512:int64'"),
     m: Optional[int] = typer.Option(None, "-m"),
     n: Optional[int] = typer.Option(None, "-n"),
     k: Optional[int] = typer.Option(None, "-k"),
@@ -171,13 +174,14 @@ def cmd_dryrun(
     backward: bool = typer.Option(False, "--backward", help="Trace backward pass + AdamW optimizer memory"),
     entry: Optional[str] = typer.Option(None, "--entry", help="Explicit function name to trace"),
     ast_only: bool = typer.Option(False, "--ast-only", help="Skip FakeTensor execution and run AST scan only"),
-    fail_on_oom: bool = typer.Option(False, "--fail-on-oom", help="Exit with code 1 if workload OOMs H200"),
+    fail_on_oom: bool = typer.Option(False, "--fail-on-oom", help="Exit with code 1 if workload OOMs target GPU"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
-    """CPU dry-run of a PyTorch/Triton or CUDA/PTX file (FakeTensor trace, crash/OOM gate, fusion check, H200 time)."""
+    """CPU dry-run of a PyTorch/Triton or CUDA/PTX file (FakeTensor trace, crash/OOM gate, fusion check, GPU latency)."""
+    hw = SPECS.get(gpu.lower(), H200_SXM)
     rep = dryrun_file(
-        file, dtype=dtype, batch=batch, seq=seq, m=m, n=n, k=k,
-        steps=steps, backward=backward, entry=entry, ast_only=ast_only,
+        file, dtype=dtype, batch=batch, seq=seq, input_shape=shape, m=m, n=n, k=k,
+        steps=steps, backward=backward, entry=entry, ast_only=ast_only, hw=hw,
     )
     if json_out:
         typer.echo(json.dumps(rep.to_dict(), indent=2))
@@ -259,6 +263,7 @@ def cmd_sol(
     gpu: str = typer.Option("h200", "--gpu"),
     batch: Optional[int] = typer.Option(None, "--batch", "-b"),
     seq: Optional[int] = typer.Option(None, "--seq"),
+    shape: Optional[str] = typer.Option(None, "--shape", help="Explicit input tensor shape, e.g. '4,512,4096'"),
     m: Optional[int] = typer.Option(None, "-m"),
     n: Optional[int] = typer.Option(None, "-n"),
     k: Optional[int] = typer.Option(None, "-k"),
@@ -271,7 +276,7 @@ def cmd_sol(
     """Compute Speed-of-Light (SOL) headroom and stop-optimizing guidance for engineers and AI agents."""
     hw = SPECS.get(gpu.lower(), H200_SXM)
     rep = sol_headroom_file(
-        file, dtype=dtype, batch=batch, seq=seq, m=m, n=n, k=k,
+        file, dtype=dtype, batch=batch, seq=seq, input_shape=shape, m=m, n=n, k=k,
         backward=backward, entry=entry, ast_only=ast_only,
         stop_threshold_pct=stop_threshold, hw=hw,
     )
@@ -850,6 +855,7 @@ def cmd_advise(
     backward: bool = typer.Option(False, "--backward"),
     batch: Optional[int] = typer.Option(None, "--batch", "-b"),
     seq: Optional[int] = typer.Option(None, "--seq"),
+    shape: Optional[str] = typer.Option(None, "--shape", help="Explicit input tensor shape, e.g. '4,512,4096'"),
     entry: Optional[str] = typer.Option(None, "--entry"),
     ast_only: bool = typer.Option(False, "--ast-only"),
     optimize: str = typer.Option("cost", "--optimize", help="Optimize for 'cost' or 'latency'"),
@@ -867,6 +873,7 @@ def cmd_advise(
         backward=backward,
         batch=batch,
         seq=seq,
+        input_shape=shape,
         entry=entry,
         ast_only=ast_only,
         optimize=optimize,
@@ -944,6 +951,43 @@ def cmd_packs(
         tau = f"{p.kendall_tau:.3f}" if p.kendall_tau is not None else "-"
         t.add_row(p.gpu_key.upper(), p.pack_id, st, mape, tau, f"torch {p.pytorch_version} / CUDA {p.cuda_version}")
     console.print(t)
+
+
+@app.command("wrap", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def cmd_wrap(
+    ctx: typer.Context,
+    gpu: str = typer.Option("h200", "--gpu", help="Target GPU SKU (b200, h200, h100, a100, l40s)"),
+    max_ops: int = typer.Option(2500, "--max-ops", help="Stop recording after N GPU ops"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Zero-edit drop-in CPU tracer: run `gpudyno wrap -- python train.py` under FakeTensorMode."""
+    cmd = list(ctx.args)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        console.print("[red]Usage:[/red] gpudyno wrap [--gpu h200] -- python train.py [args...]")
+        raise typer.Exit(2)
+    rep = wrap_python_command(cmd, gpu=gpu, max_ops=max_ops)
+    if json_out:
+        typer.echo(json.dumps(rep, indent=2))
+        if rep["status"] in ("CRASH_DETECTED", "OOM"):
+            raise typer.Exit(1)
+        return
+    st_col = "green" if rep["status"] == "OK" else "red"
+    console.print(
+        f"[bold]gpudyno wrap[/bold]  [{st_col}]{rep['status']}[/{st_col}]  "
+        f"[dim]({rep['gpu_name']} | {rep['ops_traced']} ops traced)[/dim]"
+    )
+    console.print(
+        f"  est_step     {rep['total_us']:9.1f} us   [dim](SOL={rep.get('overall_sol_pct', 0):.1f}% | bottleneck={rep['primary_bottleneck']})[/dim]"
+    )
+    console.print(
+        f"  peak_vram    {rep['peak_vram_gb']:9.3f} GB   [dim](of {rep['hbm_capacity_gb']:.0f} GB)[/dim]"
+    )
+    if rep.get("stderr_tail"):
+        console.print(f"[red]{rep['stderr_tail']}[/red]")
+    if rep["status"] in ("CRASH_DETECTED", "OOM"):
+        raise typer.Exit(1)
 
 
 @app.command("serve")

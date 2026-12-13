@@ -299,3 +299,113 @@ def test_all_five_bare_metal_receipts_certify_and_score():
         assert comp["gpu_key"] == sku
         assert comp["mape_pct"] <= max_mape, f"{sku} MAPE drifted: {comp['mape_pct']}%"
         assert comp["kendall_tau"] >= min_tau, f"{sku} tau drifted: {comp['kendall_tau']}"
+
+
+def test_hf_config_parser_and_local_path_security(tmp_path: Path):
+    from gpudyno.advisor import evaluate_workload_sizing
+    from gpudyno.hf_models import parse_hf_config
+
+    # Dense GQA (Llama-3 70B style)
+    llama_cfg = {
+        "num_hidden_layers": 80,
+        "hidden_size": 8192,
+        "intermediate_size": 28672,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "vocab_size": 128256,
+        "hidden_act": "silu",
+        "tie_word_embeddings": False,
+    }
+    sp = parse_hf_config(llama_cfg, "meta-llama/Llama-3.3-70B-Instruct")
+    assert 68.0 <= sp.params_b <= 73.0
+    assert sp.is_moe is False
+
+    # MoE + MLA (DeepSeek-V3 style)
+    ds_cfg = {
+        "num_hidden_layers": 61,
+        "hidden_size": 7168,
+        "intermediate_size": 18432,
+        "moe_intermediate_size": 2048,
+        "num_attention_heads": 128,
+        "num_key_value_heads": 128,
+        "kv_lora_rank": 512,
+        "q_lora_rank": 1536,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "n_routed_experts": 256,
+        "num_experts_per_tok": 8,
+        "n_shared_experts": 1,
+        "first_k_dense_replace": 3,
+        "vocab_size": 129280,
+        "quantization_config": {"quant_method": "fp8"},
+    }
+    ds = parse_hf_config(ds_cfg, "deepseek-ai/DeepSeek-V3")
+    assert ds.is_moe is True
+    assert ds.default_dtype == "fp8"
+    assert ds.params_b > 600.0 and ds.active_params_b < 50.0
+
+    # Local config.json path resolves cleanly via evaluate_workload_sizing
+    cfg_p = tmp_path / "config.json"
+    cfg_p.write_text(json.dumps(llama_cfg))
+    rep = evaluate_workload_sizing(model_name=str(cfg_p), dtype="fp8", users=8)
+    assert rep.weights_gb > 65.0 and len(rep.options) == 5
+
+    # Public HTTP API must reject local .json paths in model field
+    st, err = dispatch_http_request("POST", "/v1/size", {"model": str(cfg_p)}, allow_local_paths=False)
+    assert st == 400 and err["error"] == "RemotePathNotAllowed"
+
+
+def test_shape_flag_embedding_inference_and_wrap(tmp_path: Path):
+    if not torch_available():
+        return
+    from gpudyno.wrap import wrap_python_command
+
+    # Plain nn.Module with NO get_inputs() + nn.Embedding entry
+    emb_py = tmp_path / "emb_model.py"
+    emb_py.write_text(
+        "import torch, torch.nn as nn\n"
+        "class TinyLM(nn.Module):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.emb = nn.Embedding(4096, 1024)\n"
+        "        self.proj = nn.Linear(1024, 2048, bias=False)\n"
+        "    def forward(self, x):\n"
+        "        return self.proj(self.emb(x))\n"
+    )
+    # 1. Auto-detects nn.Embedding -> int64 token IDs with zero boilerplate
+    r_auto = dryrun_file(emb_py, dtype="bf16")
+    assert r_auto.status == "OK" and r_auto.trace_mode == "pytorch_faketensor"
+    assert len(r_auto.ops) >= 2
+
+    # 2. Explicit --shape works via CLI
+    r_cli = runner.invoke(app, ["dryrun", str(emb_py), "--shape", "2,128:int64", "--gpu", "b200", "--json"])
+    assert r_cli.exit_code == 0
+    assert json.loads(r_cli.stdout)["status"] == "OK"
+
+    # 3. Zero-edit `gpudyno wrap -- python train.py` traces plain script on CPU
+    train_py = tmp_path / "plain_train.py"
+    train_py.write_text(
+        "import torch, torch.nn as nn\n"
+        "m = nn.Sequential(nn.Linear(1024, 2048, bias=False), nn.SiLU(), nn.Linear(2048, 1024, bias=False)).cuda().bfloat16()\n"
+        "x = torch.randn(4, 128, 1024, device='cuda', dtype=torch.bfloat16)\n"
+        "y = m(x)\n"
+    )
+    w_rep = wrap_python_command(["python3", str(train_py)], gpu="h200")
+    assert w_rep["status"] == "OK" and w_rep["ops_traced"] >= 2 and w_rep["total_us"] > 0
+
+
+def test_agent_onboarding_files_and_static_routes():
+    from gpudyno.api_server import resolve_static_asset
+
+    for fname in ("AGENTS.md", "SKILL.md", "web/llms.txt"):
+        p = Path(fname)
+        assert p.exists(), f"Missing {fname}"
+        txt = p.read_text(encoding="utf-8")
+        assert "\u2014" not in txt, f"Em dash found in {fname}"
+        assert "https://gpudyno.dev/mcp" in txt
+
+    for route in ("/AGENTS.md", "/agents.md", "/SKILL.md", "/llms.txt"):
+        resolved = resolve_static_asset(route)
+        assert resolved is not None, f"Static route {route} did not resolve"
+        assert resolved[0].is_file()

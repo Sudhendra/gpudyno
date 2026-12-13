@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: gpudyno API
-  version: 0.3.1
+  version: 0.4.0
   summary: Predict GPU latency, VRAM, Speed-of-Light headroom, PR regressions, kernel occupancy, and cloud GPU health without a GPU.
   description: |
     `gpudyno` predicts NVIDIA H200 SXM latency, VRAM usage, OOM risk, Speed-of-Light (SOL) headroom, and cloud GPU health directly from PyTorch, Triton, and CUDA/PTX code on your CPU.

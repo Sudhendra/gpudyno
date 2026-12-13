@@ -25,7 +25,7 @@
 <div class="shell">
 <header>
 <a class="brand" href="#top"><svg width="32" height="26" viewBox="0 0 32 26" aria-hidden="true"><path fill="currentColor" d="M0 23 9 3h6L6 23zm9 0L18 3h6l-9 20zm9 0L27 3h5l-9 20z"/></svg>gpudyno</a>
-<nav><a href="#validation">Validation</a><a href="/docs/">Scalar Docs ↗</a><a href="https://github.com/Sudhendra/gpudyno">GitHub ↗</a>
+<nav><a href="#validation">Validation</a><a href="/AGENTS.md">AGENTS.md</a><a href="/docs/">Scalar Docs ↗</a><a href="https://github.com/Sudhendra/gpudyno">★ GitHub ↗</a>
 <div class="switch" role="group" aria-label="Theme">
 <button title="System" aria-label="System" data-theme="system"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="11" rx="1"/><path d="M10 14v3m-4 0h8"/></svg></button>
 <button title="Light" aria-label="Light" data-theme="light"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="4"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M4 4l1 1m10 10 1 1M4 16l1-1M15 5l1-1"/></svg></button>
@@ -34,11 +34,11 @@
 </header>
 <section class="hero">
     <div>
-    <div class="meta"><span>DOC REV <b>0.3.1</b></span><span>TARGET <b>SM_90A</b></span><span>LICENSE <b>APACHE-2.0</b></span></div>
+    <div class="meta"><span>DOC REV <b>0.4.0</b></span><span>5 GPUS <b>B200 · H200 · H100 · A100 · L40S</b></span><span>LICENSE <b>APACHE-2.0</b></span></div>
       <h1>Predict GPU performance<br>on your CPU.</h1>
-      <p>Trace PyTorch models and Triton kernels, size GPU fleets, and catch latency regressions before you rent a GPU.</p>
+      <p>Trace PyTorch models and Triton kernels, size any HuggingFace LLM across 5 calibrated GPUs, and catch regressions before you rent a GPU.</p>
       <div class="dock">
-        <div id="tabs" role="group" aria-label="Command type"><button aria-pressed="true">CLI</button><button aria-pressed="false">MCP</button><button aria-pressed="false">GitHub Actions</button></div>
+        <div id="tabs" role="group" aria-label="Command type"><button aria-pressed="true">CLI</button><button aria-pressed="false">MCP</button><button aria-pressed="false">Agent Skill</button><button aria-pressed="false">GitHub Actions</button></div>
         <div class="command"><span id="prompt">$</span><code id="command">uvx gpudyno dryrun model.py</code><button id="copy" data-copy="command" aria-label="Copy command"><svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1"/><path d="M3 11H2V2h9v1"/></svg><span>Copy</span></button></div>
       </div>
     </div>
@@ -63,8 +63,8 @@
 <main id="bench">
 <span class="skip" role="status" id="copied"></span>
 <div role="tablist" aria-label="Workbench">
-<button role="tab" id="t1" aria-controls="trace" aria-selected="true">Dry-Run &amp; SOL Oracle</button>
-<button role="tab" id="t2" aria-controls="size" aria-selected="false" tabindex="-1">Multi-GPU LLM Sizer</button>
+<button role="tab" id="t1" aria-controls="trace" aria-selected="true">Dry-Run &amp; 5-GPU Advise</button>
+<button role="tab" id="t2" aria-controls="size" aria-selected="false" tabindex="-1">HF LLM Sizer &amp; SLA</button>
 <button role="tab" id="t3" aria-controls="diff" aria-selected="false" tabindex="-1">Variant Diff &amp; PR Gate</button>
 </div>
 <form role="tabpanel" id="trace" aria-labelledby="t1">
@@ -78,31 +78,43 @@
 <div class="line toolbar"><span id="filename"></span><button type="button" id="expand" aria-expanded="false" aria-label="Expand editor" title="Expand editor"><svg viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5M3 12v5h5m4 0h5v-5"/></svg></button></div>
 <div class="source"><pre aria-hidden="true" id="paint"></pre><textarea aria-label="Python source" id="code" spellcheck="false" wrap="off" required></textarea></div>
 </div>
-<div class="actions"><button class="run"><svg viewBox="0 0 20 20"><path fill="currentColor" stroke="none" d="M5 3v14l12-7z"/></svg><span id="runLabel">Run trace</span></button><span role="status"></span></div>
+<div class="actions"><button class="run" type="submit"><svg viewBox="0 0 20 20"><path fill="currentColor" stroke="none" d="M5 3v14l12-7z"/></svg><span id="runLabel">Run trace</span></button><button class="secondary" type="button" id="adviseBtn">Compare 5 GPUs</button><span role="status"></span></div>
 <div class="results"></div>
 </form>
 <form role="tabpanel" id="size" aria-labelledby="t2" hidden>
 <div class="fields">
-<label>Model<select id="model"><option value="llama-3-70b">Llama-3 70B</option><option value="llama-3-8b">Llama-3 8B</option><option value="qwen-2.5-72b">Qwen-2.5 72B</option><option value="deepseek-v3">DeepSeek-V3</option><option value="mixtral-8x7b">Mixtral 8x7B</option></select></label>
+<label>Model (alias or HuggingFace org/model)<input id="model" type="text" list="model-list" value="llama-3-70b" placeholder="e.g. Qwen/Qwen2.5-72B-Instruct" required></label>
+<datalist id="model-list">
+<option value="llama-3-70b">Llama-3 70B</option>
+<option value="llama-3.3-70b">Llama-3.3 70B</option>
+<option value="llama-3-8b">Llama-3 8B</option>
+<option value="qwen-2.5-72b">Qwen-2.5 72B</option>
+<option value="qwen-3-32b">Qwen3 32B</option>
+<option value="qwen-3-235b">Qwen3 235B-A22B (MoE)</option>
+<option value="deepseek-v3">DeepSeek-V3 (671B MoE)</option>
+<option value="mixtral-8x7b">Mixtral 8x7B (MoE)</option>
+<option value="Qwen/Qwen2.5-72B-Instruct">HF: Qwen/Qwen2.5-72B-Instruct</option>
+<option value="mistralai/Mistral-Small-24B-Instruct-2501">HF: Mistral Small 24B</option>
+</datalist>
 <label>Dtype<select id="precision"><option value="fp8">FP8</option><option value="bf16">BF16</option><option value="nvfp4">NVFP4</option></select></label>
 <label>Users<input id="users" type="number" min="1" max="512" value="8" required></label>
 <label>Context<input id="context" type="number" min="512" max="131072" step="512" value="8192" required></label>
 <label>Hours<input id="hours" type="number" min="0.5" max="720" step="0.5" value="4" required></label>
 </div>
-<div class="actions"><button class="run">Size workload</button><span role="status"></span></div><div class="results"></div>
+<div class="actions"><button class="run" type="submit">Size 5 GPUs</button><button class="secondary" type="button" id="slaBtn">Serving SLA Sweep</button><span role="status"></span></div><div class="results"></div>
 </form>
 <form role="tabpanel" id="diff" aria-labelledby="t3" hidden>
 <div class="pair"><label>Baseline · before<textarea id="before" required spellcheck="false" wrap="off"></textarea></label><label>Candidate · after<textarea id="after" required spellcheck="false" wrap="off"></textarea></label></div>
 <div class="fields"><label>Max regression (%)<input type="number" id="reg" step=".5" value="6" required></label><label>Fleet GPUs<input type="number" id="fleet" min="1" max="1024" value="8" required></label><label class="check"><input id="oom" type="checkbox" checked>Fail on OOM</label></div>
 <div class="actions"><button class="run">Compare variants</button><span role="status"></span></div><div class="results"></div>
 </form>
-<section class="validation" id="validation"><h2>Blind Bare-Metal H200 Validation</h2><p>Blind predictions against bare-metal measurements on a RunPod H200 SXM.</p>
-<details><summary>Mean absolute percentage error<i></i><code>5.03% MAPE</code></summary><p>Across 13 operators, median absolute percentage error was 3.74%. The 95% prediction intervals covered 84.6% of measurements.</p></details>
-<details><summary>Llama-3 8B block · fused RMSNorm<i></i><code>-0.9%</code></summary><p>The held-out block took 1,382.93 µs against a prediction of 1,370.93 µs.</p></details>
-<details><summary>Llama-3 8B block · unfused RMSNorm<i></i><code>-2.5%</code></summary><p>The measured step took 1,558.50 µs against a prediction of 1,520.05 µs.</p></details>
-<details><summary>Kendall rank correlation<i></i><code>τ = 0.974</code></summary><p>Kendall’s tau compares the predicted and measured latency rankings. A value of 1 indicates identical ordering.</p></details>
-<details><summary>HBM3e bandwidth<i></i><code>4.223 TB/s</code></summary><p>A 2 GiB streaming benchmark measured sustained bandwidth on the 700 W accelerator.</p></details>
-<a href="/docs/#architecture">Architecture &amp; accuracy ↗</a>
+<section class="validation" id="validation"><h2>Bare-Metal Validation Across 5 NVIDIA GPUs</h2><p>Every SKU ships with a signed bare-metal RunPod receipt (12-13 workloads including 2 held-out Llama-3 8B Transformer blocks never fit during calibration).</p>
+<details open><summary>NVIDIA H200 SXM · 141GB HBM3e (blind validated)<i></i><code>5.03% MAPE · τ = 0.974</code></summary><p>Median APE 3.74%, 95% CI coverage 84.6%. Held-out Llama-3 8B block: -0.9% fused (1,371 vs 1,383 µs) and -2.5% unfused (1,520 vs 1,559 µs). Cold SM HBM3e peak: 4.223 TB/s.</p></details>
+<details><summary>NVIDIA H100 SXM5 · 80GB HBM3 (bare-metal calibrated)<i></i><code>7.71% MAPE · τ = 0.923</code></summary><p>Median APE 3.99%, 60s soak PASS (1.1% droop, 66C). Held-out Llama-3 8B block: +1.1% fused (1,424 vs 1,409 µs) and -0.2% unfused (1,663 vs 1,666 µs). Cold SM HBM3 peak: 3.000 TB/s.</p></details>
+<details><summary>NVIDIA A100 SXM4 · 80GB HBM2e (bare-metal calibrated)<i></i><code>8.10% MAPE · τ = 1.000</code></summary><p>Median APE 5.67%, perfect rank order, 60s soak PASS (1.2% droop, 64C). Held-out Llama-3 8B block: +0.7% fused (4,012 vs 3,984 µs) and -9.4% unfused. Cold SM HBM2e peak: 1.720 TB/s.</p></details>
+<details><summary>NVIDIA L40S PCIe · 48GB GDDR6 (bare-metal calibrated)<i></i><code>8.85% MAPE · τ = 0.897</code></summary><p>Median APE 6.62%, 60s soak PASS (2.5% droop, 72C). Real 350W power limit caps 8192³ BF16 at 186 TFLOP/s and cold GDDR6 at 0.659 TB/s, proving H100 and B200 beat L40S on $/1M steps. Held-out Llama-3 8B fused: +5.9%.</p></details>
+<details><summary>NVIDIA B200 SXM · 180GB HBM3e (bare-metal calibrated)<i></i><code>13.56% MAPE · τ = 0.916</code></summary><p>Median APE 8.32%, 60s soak PASS (0.0% droop, 60C, 6.765 TB/s HBM3e). Every B200 GEMM (4096³ BF16 -3.8%, 8192³ BF16 +0.1%, 4096³ FP8 +1.6%) and 512 MB stream (-0.6%) lands within 0.1% to 3.8%. The residual on q=4096 GQA prefill reflects PyTorch 2.9.1+cu128 falling back from FA3/Blackwell-TMA.</p></details>
+<div class="val-links"><a href="/docs/#architecture">Architecture &amp; accuracy ↗</a><a href="https://github.com/Sudhendra/gpudyno/tree/main/data">Signed receipts on GitHub ↗</a><a href="/AGENTS.md">Agent setup (AGENTS.md) ↗</a></div>
 </section>
 </main>
 </div>

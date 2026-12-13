@@ -4,7 +4,7 @@
 
 Trace PyTorch models and Triton or CUDA kernels, size GPU fleets, catch VRAM and latency regressions in CI, and check cloud GPU health before you rent a GPU.
 
-[Live Workbench (gpudyno.dev)](https://gpudyno.dev) &middot; [Scalar Docs & API](https://gpudyno.dev/docs/) &middot; [OpenAPI Spec](docs/openapi.yaml) &middot; [Apache-2.0](LICENSE)
+[Live Workbench (gpudyno.dev)](https://gpudyno.dev) &middot; [AGENTS.md](AGENTS.md) &middot; [Scalar Docs & API](https://gpudyno.dev/docs/) &middot; [OpenAPI Spec](docs/openapi.yaml) &middot; [Apache-2.0](LICENSE)
 
 <a href="https://gpudyno.dev">
   <picture>
@@ -22,11 +22,12 @@ Renting an H200 SXM node just to find a shape mismatch, an OOM, an unfused eleme
 
 | Command | What it does |
 | :--- | :--- |
-| `gpudyno dryrun model.py [--backward]` | Traces unmodified PyTorch scripts on CPU via `FakeTensorMode`. Catches shape and dtype crashes, estimates peak VRAM and OOM risk, predicts H200 step latency with a 95% confidence interval, and flags unfused chains. |
+| `gpudyno dryrun model.py [--shape 4,512,4096]` | Traces unmodified PyTorch scripts on CPU via `FakeTensorMode` (with or without `get_inputs()`). Catches shape/dtype crashes, estimates peak VRAM and OOM risk, predicts latency with a 95% CI, and flags unfused chains. |
+| `gpudyno wrap -- python train.py` | Zero-edit drop-in wrapper: intercepts any unmodified PyTorch command into `FakeTensorMode` on CPU and reports VRAM, step latency, SOL%, and runtime errors before touching a GPU. |
 | `gpudyno sol model.py` | Reports `% of Speed-of-Light` headroom, recoverable microseconds, fusion wins, and a `stop_optimizing` flag so developers and coding agents know when to stop tuning. |
-| `gpudyno diff a.py b.py` | Compares two variants on CPU using a 6% H200 hardware noise floor (deltas inside hardware jitter return `ABSTAIN`), checks VRAM/OOM regressions, estimates monthly fleet cost impact, and renders a GitHub PR comment. |
+| `gpudyno diff a.py b.py` | Compares two variants on CPU using a 6% hardware noise floor (deltas inside jitter return `ABSTAIN`), checks VRAM/OOM regressions, estimates monthly fleet cost impact, and renders a GitHub PR comment. |
 | `gpudyno advise model.py` | Evaluates any PyTorch/Triton/CUDA file across B200, H200, H100, A100, and L40S on CPU, computing VRAM fit, step latency, `$/1M steps`, and the cost/latency Pareto frontier. |
-| `gpudyno serve --model llama-3-70b` | Models continuous-batching vLLM/SGLang serving SLAs: PagedAttention KV-cache OOM cliff, chunked-prefill TTFT, decode TPOT, `tok/s/user`, and `$/1M output tokens` across concurrency sweeps. |
+| `gpudyno serve --model Qwen/Qwen2.5-72B-Instruct` | Resolves any HuggingFace `org/model` (`config.json` only, zero weights) and models continuous-batching vLLM/SGLang serving SLAs: PagedAttention KV-cache OOM cliff, TTFT, TPOT, `tok/s/user`, and `$/1M output tokens`. |
 | `gpudyno mcp` | Runs a JSON-RPC 2.0 MCP server over stdio or remote Streamable HTTP (10 read-only tools, 3 resources, isolated stdout) for Claude Code, Cursor, Codex, and custom agent loops. |
 | `gpudyno predict kernel k.cu` / `rank` | Parses `ptxas -v` register/SMEM/spill output, Hopper SM90A warp occupancy, WGMMA/TMA instructions, and Triton `@triton.autotune` configs to rank kernel variants. |
 | `gpudyno size --model llama-3-70b` | Compares H200, H100, A100, and L40S for VRAM fit (weights + KV cache), TTFT, tokens/sec/user, hourly rate, and `$/1M tokens`. |
@@ -110,16 +111,19 @@ gpudyno certify data/real_b200_runpod.json
 
 ---
 
-## MCP Server (Claude Code, Cursor, Codex)
+## Agent Setup (Claude Code, Cursor, Codex, OpenCode)
 
-Connect `gpudyno` remotely over Streamable HTTP (zero local install) or locally over stdio:
+Point any AI coding agent at `https://gpudyno.dev/AGENTS.md` (or `https://gpudyno.dev/llms.txt`) and ask it to set up `gpudyno`, or connect directly:
 
 ```bash
-# Remote Streamable HTTP (zero install)
+# Remote Streamable HTTP MCP (zero local install)
 claude mcp add --transport http gpudyno https://gpudyno.dev/mcp
 
-# Local stdio (traces files directly in your workspace)
+# Local stdio MCP (traces files directly in your workspace)
 claude mcp add gpudyno -- uvx gpudyno mcp
+
+# Install as an Agent Skill
+npx skills add Sudhendra/gpudyno
 
 # Print ready-to-paste config for Cursor, Claude Desktop, and Codex
 gpudyno mcp --print-config

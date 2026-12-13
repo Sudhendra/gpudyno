@@ -1,0 +1,27 @@
+# gpudyno
+
+> Predict NVIDIA GPU latency, peak VRAM, OOM risk, Speed-of-Light headroom, cross-GPU cost (B200, H200, H100, A100, L40S), and cloud GPU health on your CPU in ~50 ms before renting a GPU. Apache-2.0.
+
+## Agent Quickstart (Zero Install)
+- Remote Streamable HTTP MCP: `https://gpudyno.dev/mcp`
+- Claude Code: `claude mcp add --transport http gpudyno https://gpudyno.dev/mcp`
+- Local stdio MCP: `claude mcp add gpudyno -- uvx gpudyno mcp`
+- Agent Skill: `npx skills add Sudhendra/gpudyno`
+- CLI: `uvx gpudyno dryrun model.py --shape 4,512,4096`
+- Zero-edit wrapper: `gpudyno wrap -- python train.py`
+- Any HuggingFace model: `gpudyno serve --model Qwen/Qwen2.5-72B-Instruct --gpu h200 --dtype fp8`
+
+## Docs & Machine-Readable Specs
+- [Full Agent Setup Guide (AGENTS.md)](https://gpudyno.dev/AGENTS.md): Complete setup instructions, tool routing table, and honesty rules for AI coding agents.
+- [Agent Skill Definition (SKILL.md)](https://gpudyno.dev/SKILL.md): Skill file compatible with `npx skills add Sudhendra/gpudyno`.
+- [Live Web Workbench](https://gpudyno.dev/): Zero-install PyTorch/Triton tracer, 5-GPU Pareto advisor, HuggingFace LLM sizer, and PR diff gate.
+- [Scalar API Reference](https://gpudyno.dev/docs/): Interactive REST API and guides.
+- [OpenAPI 3.1 Specification](https://gpudyno.dev/docs/openapi.yaml): Complete REST schema for `/v1/dryrun`, `/v1/sol`, `/v1/diff`, `/v1/advise`, `/v1/serve`, `/v1/size`, `/v1/predict`, `/v1/rank`, `/v1/kernel/analyze`, `/v1/certify`, `/v1/packs`, `/v1/hardware`.
+- [GitHub Repository](https://github.com/Sudhendra/gpudyno): Apache-2.0 source, GitHub Actions PR gate (`Sudhendra/gpudyno@v0.4.0`), and 5 signed bare-metal RunPod receipts (`data/real_*_runpod.json`).
+
+## Bare-Metal Calibration Summary (5 GPUs)
+- NVIDIA H200 SXM (141GB): Blind validated, 5.03% MAPE, tau=0.974, held-out Llama-3 8B -0.9% fused / -2.5% unfused.
+- NVIDIA H100 SXM5 (80GB): Bare-metal calibrated, 7.71% MAPE, tau=0.923, held-out Llama-3 8B +1.1% fused / -0.2% unfused.
+- NVIDIA A100 SXM4 (80GB): Bare-metal calibrated, 8.10% MAPE, tau=1.000, held-out Llama-3 8B +0.7% fused / -9.4% unfused.
+- NVIDIA L40S PCIe (48GB): Bare-metal calibrated, 8.85% MAPE, tau=0.897, held-out Llama-3 8B +5.9% fused / +15.5% unfused.
+- NVIDIA B200 SXM (180GB): Bare-metal calibrated, 13.56% MAPE, tau=0.916 (GEMMs & HBM3e within 0.1%-3.8%; PyTorch 2.9.1+cu128 GQA SDPA prefill fallback documented honestly).

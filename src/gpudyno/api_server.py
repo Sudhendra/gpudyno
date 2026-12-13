@@ -78,6 +78,16 @@ def resolve_static_asset(url_path: str, root_dir: Path | None = None) -> tuple[P
     base = (root_dir or _repo_root()).resolve()
     clean = urlparse(url_path).path
 
+    if clean in ("/AGENTS.md", "/agents.md"):
+        candidate = (base / "AGENTS.md").resolve()
+        if candidate.is_relative_to(base) and candidate.is_file():
+            return candidate, "text/markdown; charset=utf-8"
+        return None
+    if clean in ("/SKILL.md", "/skill.md"):
+        candidate = (base / "SKILL.md").resolve()
+        if candidate.is_relative_to(base) and candidate.is_file():
+            return candidate, "text/markdown; charset=utf-8"
+        return None
     if clean == "/docs" or clean == "/docs/":
         target_dir = (base / "docs").resolve()
         candidate = (target_dir / "index.html").resolve()
@@ -190,6 +200,10 @@ def dispatch_http_request(
             if clean_path == "/v1/rank" and isinstance(req_body.get("candidates"), list):
                 if any(isinstance(c, dict) and c.get("file_path") for c in req_body["candidates"]):
                     bad_keys.append("candidates[].file_path")
+            if clean_path in ("/v1/size", "/v1/serve"):
+                m_val = str(req_body.get("model") or "").strip()
+                if m_val.startswith(("/", ".")) or m_val.endswith(".json"):
+                    bad_keys.append("model (local path)")
             if bad_keys:
                 return HTTPStatus.BAD_REQUEST, {
                     "error": "RemotePathNotAllowed",
