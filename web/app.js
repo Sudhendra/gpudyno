@@ -374,7 +374,10 @@ function bind(id, compute) {
     } catch (err) {
       if (pending !== request) return;
       if (id === "trace") telemetry("Unavailable");
-      results.replaceChildren(note(request.signal.aborted ? "Request timed out. Try again." : err.message,true));
+      const msg = request.signal.aborted ? "Request timed out. Try again." : err.message;
+      const box = note(msg,true);
+      box.append(" ",reportIssueLink("Workbench request failed ("+id+")",msg,id==="trace"?editor.value:""));
+      results.replaceChildren(box);
       status.textContent = "Request failed";
     } finally {
       clearTimeout(timer);
@@ -382,6 +385,24 @@ function bind(id, compute) {
     }
   };
 }
+function reportIssueLink(title, details, snippet) {
+  const params = new URLSearchParams({
+    template: "bug_report.yml",
+    title: title.slice(0, 100),
+    surface: "Web Workbench (gpudyno.dev)",
+    repro: (snippet || "").slice(0, 1800),
+    actual: (details || "").slice(0, 800),
+    env: "gpudyno.dev",
+  });
+  const a = make("a", "Report unexpected bug on GitHub ↗");
+  a.href = "https://github.com/Sudhendra/gpudyno/issues/new?" + params.toString();
+  a.target = "_blank";
+  a.rel = "noopener";
+  a.style.marginLeft = "8px";
+  a.style.textDecoration = "underline";
+  return a;
+}
+
 const pretty = s => clean(s).toLowerCase().replaceAll("_"," ")
   .replace(/^./,c=>c.toUpperCase()).replace(/\b(ast|hbm|sm|l2|cuda|vram)\b/gi,c=>c.toUpperCase());
 bind("trace",async signal => {
@@ -400,8 +421,12 @@ bind("trace",async signal => {
   const [dry,oracle] = await Promise.allSettled(["dryrun","sol"].map(route=>api(route,payload,signal)));
   if (dry.status === "rejected") throw dry.reason;
   const d = dry.value, s = oracle.value;
-  if (d.crash || d.status === "CRASH_DETECTED") return {
-    mode:"Crash detected",load:["Crash"],nodes:[note([d.crash?.type,d.crash?.message,d.crash?.location].filter(Boolean).join(" · ") || "CPU trace failed",true)]};
+  if (d.crash || d.status === "CRASH_DETECTED") {
+    const detail = [d.crash?.type,d.crash?.message,d.crash?.location].filter(Boolean).join(" · ") || "CPU trace failed";
+    const box = note(detail,true);
+    box.append(" ",reportIssueLink("Tracer crash: "+(d.crash?.type || "Error"),detail,source.code));
+    return {mode:"Crash detected",load:["Crash"],nodes:[box]};
+  }
   const ops = s?.ops?.length ? s.ops : d.ops || [];
   const capacity = hardware[source.gpu]?.hbm_capacity_gb ?? ({h200:141,h100:80,a100:80,l40s:48})[source.gpu];
   const oom = d.status === "OOM" || d.vram_gb > capacity;

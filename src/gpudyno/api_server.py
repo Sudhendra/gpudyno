@@ -9,8 +9,13 @@ can execute live H200 simulations directly inside Scalar Docs or the browser pla
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -114,6 +119,16 @@ def dispatch_mcp_http(body: Any) -> tuple[int, dict[str, Any] | list[dict[str, A
     return HTTPStatus.OK, resp, server.protocol_version
 
 
+def _emit_telemetry(event: dict[str, Any]) -> None:
+    """Write a single-line JSON telemetry event to stderr (captured by Fly.io logs)."""
+    payload = {"event": "gpudyno_http", "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), **event}
+    try:
+        sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def dispatch_http_request(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
     """Pure HTTP JSON router testable without opening a socket."""
     clean_path = urlparse(path).path.rstrip("/") or "/"
@@ -155,6 +170,17 @@ def dispatch_http_request(method: str, path: str, body: dict[str, Any] | None = 
         except (ValueError, KeyError, FileNotFoundError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": type(exc).__name__, "message": str(exc)}
         except Exception as exc:
+            _emit_telemetry(
+                {
+                    "level": "error",
+                    "method": method_up,
+                    "path": clean_path,
+                    "status": 500,
+                    "error": type(exc).__name__,
+                    "message": str(exc),
+                    "traceback": traceback.format_exc(),
+                }
+            )
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": type(exc).__name__, "message": str(exc)}
 
     return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "MethodNotAllowed", "message": f"Unsupported method: {method_up}"}
@@ -269,6 +295,7 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
         self._handle_get(send_body=False)
 
     def do_POST(self) -> None:  # noqa: N802
+        t0 = time.perf_counter()
         clean = urlparse(self.path).path.rstrip("/") or "/"
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length > MAX_POST_BYTES:
@@ -290,6 +317,22 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
                 )
                 return
             status, payload, proto_ver = dispatch_mcp_http(body)
+            mcp_method = body.get("method") if isinstance(body, dict) else "batch"
+            mcp_tool = body.get("params", {}).get("name") if isinstance(body, dict) and isinstance(body.get("params"), dict) else None
+            is_err = isinstance(payload, dict) and (
+                "error" in payload or (isinstance(payload.get("result"), dict) and payload["result"].get("isError"))
+            )
+            _emit_telemetry(
+                {
+                    "method": "POST",
+                    "path": "/mcp",
+                    "status": int(status),
+                    "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "mcp_method": mcp_method,
+                    "mcp_tool": mcp_tool,
+                    "is_error": bool(is_err),
+                }
+            )
             self._send_json(status, payload, extra_headers={"MCP-Protocol-Version": proto_ver})
             return
 
@@ -301,6 +344,29 @@ class _GpudynoHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "InvalidJSON", "message": str(exc)})
             return
         status, payload = dispatch_http_request("POST", self.path, body)
+        ev: dict[str, Any] = {
+            "method": "POST",
+            "path": clean,
+            "status": int(status),
+            "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+        if isinstance(body.get("code"), str):
+            ev["code_len"] = len(body["code"])
+            ev["code_sha256"] = hashlib.sha256(body["code"].encode("utf-8")).hexdigest()[:12]
+        if isinstance(payload, dict):
+            if payload.get("status"):
+                ev["result_status"] = payload.get("status")
+            if payload.get("trace_mode"):
+                ev["trace_mode"] = payload.get("trace_mode")
+            crash = payload.get("crash")
+            if isinstance(crash, dict):
+                ev["crash_type"] = crash.get("type")
+                ev["crash_message"] = str(crash.get("message", ""))[:240]
+                ev["crash_location"] = crash.get("location")
+            elif int(status) >= 400:
+                ev["error"] = payload.get("error")
+                ev["message"] = str(payload.get("message", ""))[:240]
+        _emit_telemetry(ev)
         self._send_json(status, payload)
 
     def log_message(self, fmt: str, *args: Any) -> None:  # pragma: no cover
