@@ -1,6 +1,15 @@
 # gpudyno
 
-[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sudhendra-gpudyno-cd36a051/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sudhendra-gpudyno-cd36a051)
+<p>
+  <a href="https://pypi.org/project/gpudyno/"><img src="https://img.shields.io/pypi/v/gpudyno?color=5ca8d8" alt="PyPI" height="20"></a>
+  <a href="https://github.com/Sudhendra/gpudyno/actions/workflows/ci.yml"><img src="https://github.com/Sudhendra/gpudyno/actions/workflows/ci.yml/badge.svg" alt="CI" height="20"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 License" height="20"></a>
+  <a href="https://glama.ai/mcp/servers/Sudhendra/gpudyno"><img src="https://glama.ai/mcp/servers/Sudhendra/gpudyno/badges/score.svg" alt="Glama MCP Server" height="20"></a>
+  <a href="https://www.tensorblock.co/mcp/servers/github-sudhendra-gpudyno-cd36a051"><img src="https://mcp-index.tensorblock.co/v1/servers/github-sudhendra-gpudyno-cd36a051/badge.svg" alt="Indexed on TensorBlock MCP Index" height="20"></a>
+  <a href="https://mcpservers.org/servers/sudhendra/gpudyno"><img src="https://mcpservers.org/badge.svg" alt="Listed on mcpservers.org" height="20"></a>
+  <a href="https://mcptry.com/servers/io.github.Sudhendra/gpudyno"><img src="https://mcptry.com/badge/io.github.Sudhendra/gpudyno" alt="mcptry" height="20"></a>
+  <a href="https://serverdex.io/server/io-github-sudhendra-gpudyno?utm_source=badge"><img src="https://serverdex.io/brand/badge.svg" alt="Listed on Serverdex" height="20"></a>
+</p>
 
 **Predict GPU performance on your CPU.**
 
@@ -133,8 +142,6 @@ gpudyno mcp --print-config
 
 Exposed tools (10): `dryrun_script`, `sol_headroom`, `diff_variants`, `advise_workload`, `serve_sla`, `predict_op`, `analyze_kernel`, `rank_kernels`, `size_workload`, and `certify_receipt`. Resources (3): `gpudyno://hardware/specs`, `gpudyno://models/catalog`, and `gpudyno://calibration/packs`.
 
-[![Glama MCP Server](https://glama.ai/mcp/servers/Sudhendra/gpudyno/badges/score.svg)](https://glama.ai/mcp/servers/Sudhendra/gpudyno) [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/sudhendra/gpudyno) [![mcptry](https://mcptry.com/badge/io.github.Sudhendra/gpudyno)](https://mcptry.com/servers/io.github.Sudhendra/gpudyno)[![Gpudyno — listed on Serverdex](https://serverdex.io/brand/badge.svg)](https://serverdex.io/server/io-github-sudhendra-gpudyno?utm_source=badge)
-
 Browse tools and inspect the server online via [Glama](https://glama.ai/mcp/servers/Sudhendra/gpudyno) or the [Glama MCP Inspector](https://glama.ai/mcp/inspector).
 
 ---
@@ -155,7 +162,7 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
-      - uses: Sudhendra/gpudyno@v0.2.0
+      - uses: Sudhendra/gpudyno@v0.4.0
         with:
           target-file: models/transformer_block.py
           dtype: bf16
