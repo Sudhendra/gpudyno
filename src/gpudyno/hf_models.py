@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -179,8 +180,6 @@ def fetch_hf_model_spec(model_id: str, timeout_s: float = 6.0) -> "ModelSpec":
 
             suggestions: list[str] = []
             try:
-                import urllib.parse
-
                 sq = urllib.parse.urlencode({"search": raw_id, "sort": "downloads", "direction": "-1", "limit": 3})
                 sreq = urllib.request.Request(
                     f"https://huggingface.co/api/models?{sq}",
