@@ -131,7 +131,7 @@ gpudyno mcp --print-config
 
 Exposed tools (10): `dryrun_script`, `sol_headroom`, `diff_variants`, `advise_workload`, `serve_sla`, `predict_op`, `analyze_kernel`, `rank_kernels`, `size_workload`, and `certify_receipt`. Resources (3): `gpudyno://hardware/specs`, `gpudyno://models/catalog`, and `gpudyno://calibration/packs`.
 
-[![Glama MCP Server](https://glama.ai/mcp/servers/Sudhendra/gpudyno/badges/score.svg)](https://glama.ai/mcp/servers/Sudhendra/gpudyno) [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/sudhendra/gpudyno) [![mcptry](https://mcptry.com/badge/io.github.Sudhendra/gpudyno)](https://mcptry.com/servers/io.github.Sudhendra/gpudyno)
+[![Glama MCP Server](https://glama.ai/mcp/servers/Sudhendra/gpudyno/badges/score.svg)](https://glama.ai/mcp/servers/Sudhendra/gpudyno) [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/sudhendra/gpudyno) [![mcptry](https://mcptry.com/badge/io.github.Sudhendra/gpudyno)](https://mcptry.com/servers/io.github.Sudhendra/gpudyno)[![Gpudyno — listed on Serverdex](https://serverdex.io/brand/badge.svg)](https://serverdex.io/server/io-github-sudhendra-gpudyno?utm_source=badge)
 
 Browse tools and inspect the server online via [Glama](https://glama.ai/mcp/servers/Sudhendra/gpudyno) or the [Glama MCP Inspector](https://glama.ai/mcp/inspector).
 
