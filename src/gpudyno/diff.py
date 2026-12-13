@@ -165,6 +165,7 @@ def diff_files(
     dtype: str = "bf16",
     batch: int | None = None,
     seq: int | None = None,
+    input_shape: str | None = None,
     m: int | None = None,
     n: int | None = None,
     k: int | None = None,
@@ -183,11 +184,11 @@ def diff_files(
     policy = gate_policy or GatePolicy()
 
     ra = dryrun_file(
-        before_path, dtype=dtype, batch=batch, seq=seq, m=m, n=n, k=k,
+        before_path, dtype=dtype, batch=batch, seq=seq, input_shape=input_shape, m=m, n=n, k=k,
         steps=steps, rate_per_hr=rate, backward=backward, entry=entry, ast_only=ast_only, hw=hw,
     )
     rb = dryrun_file(
-        after_path, dtype=dtype, batch=batch, seq=seq, m=m, n=n, k=k,
+        after_path, dtype=dtype, batch=batch, seq=seq, input_shape=input_shape, m=m, n=n, k=k,
         steps=steps, rate_per_hr=rate, backward=backward, entry=entry, ast_only=ast_only, hw=hw,
     )
     sol_a = analyze_sol_headroom(ra, hw=hw)

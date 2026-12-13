@@ -161,28 +161,34 @@ def test_mcp_all_tools_and_stdout_isolation():
 
 
 def test_mcp_registry_annotations_output_schemas_and_manifests():
-    """Verify Glama / Smithery / Official MCP Registry readiness (annotations + outputSchema + manifests)."""
+    """Verify Glama / Official MCP Registry readiness (honest annotations + outputSchema + manifests)."""
     assert len(TOOL_DEFINITIONS) == 10
+    trace_tools = {"dryrun_script", "sol_headroom", "diff_variants", "advise_workload"}
+    hf_tools = {"size_workload", "serve_sla"}
     for tool in TOOL_DEFINITIONS:
-        assert tool.get("title"), f"Missing title on {tool['name']}"
+        name = tool["name"]
+        assert tool.get("title"), f"Missing title on {name}"
         ann = tool.get("annotations")
-        assert isinstance(ann, dict), f"Missing annotations on {tool['name']}"
-        assert ann["readOnlyHint"] is True
+        assert isinstance(ann, dict), f"Missing annotations on {name}"
+        assert ann["readOnlyHint"] is (name not in trace_tools), f"Unexpected readOnlyHint on {name}"
         assert ann["destructiveHint"] is False
         assert ann["idempotentHint"] is True
-        assert ann["openWorldHint"] is False
+        assert ann["openWorldHint"] is (name in hf_tools), f"Unexpected openWorldHint on {name}"
+        if name in trace_tools:
+            assert "shape" in tool["inputSchema"]["properties"], f"Missing shape param on {name}"
         out_schema = tool.get("outputSchema")
         assert isinstance(out_schema, dict) and out_schema.get("type") == "object"
-        assert out_schema.get("required"), f"Missing required fields in outputSchema for {tool['name']}"
+        assert out_schema.get("required"), f"Missing required fields in outputSchema for {name}"
 
-    # Keep total MCP tool declaration footprint compact (< 18 KB / ~4,500 tokens across 10 tools)
-    assert len(json.dumps(TOOL_DEFINITIONS)) < 18000
+    # Keep total MCP tool declaration footprint compact (< 20 KB across 10 tools)
+    assert len(json.dumps(TOOL_DEFINITIONS)) < 20000
 
     glama = json.loads(Path("glama.json").read_text(encoding="utf-8"))
     assert "Sudhendra" in glama["maintainers"]
 
     server_manifest = json.loads(Path("server.json").read_text(encoding="utf-8"))
     assert server_manifest["name"] == "io.github.Sudhendra/gpudyno"
+    assert len(server_manifest["description"]) <= 100
     assert server_manifest["packages"][0]["identifier"] == "gpudyno"
 
     dockerfile_mcp = Path("Dockerfile.mcp").read_text(encoding="utf-8")

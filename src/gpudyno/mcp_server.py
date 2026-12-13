@@ -151,11 +151,13 @@ def _tool_diff_variants(args: dict[str, Any]) -> dict[str, Any]:
             dtype=str(args.get("dtype", "bf16")),
             batch=args.get("batch"),
             seq=args.get("seq"),
+            input_shape=args.get("shape"),
             m=args.get("m"),
             n=args.get("n"),
             k=args.get("k"),
             backward=bool(args.get("backward", False)),
             entry=args.get("entry"),
+            ast_only=bool(args.get("ast_only", False)),
             fleet_gpus=int(args.get("fleet_gpus", 8)),
             hourly_rate_usd=args.get("hourly_rate_usd"),
             gate_policy=policy,
@@ -387,16 +389,38 @@ def _ro_annotations(title: str) -> dict[str, Any]:
     }
 
 
+def _trace_annotations(title: str) -> dict[str, Any]:
+    """Annotations for FakeTensorMode tracing tools (executes supplied trusted Python code unless ast_only=True)."""
+    return {
+        "title": title,
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+
+
+def _hf_annotations(title: str) -> dict[str, Any]:
+    """Annotations for read-only sizing/serving tools that can fetch ~2 KB HuggingFace config.json over HTTPS."""
+    return {
+        "title": title,
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    }
+
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dryrun_script",
         "title": "Zero-GPU Dry-Run",
         "description": (
-            "Zero-GPU CPU dry-run of a PyTorch/Triton/CUDA file or inline code snippet on H200 SXM. "
-            "Catches shape/dtype crashes, computes exact VRAM breakdown and OOM risk, predicts step latency "
-            "with 95% confidence intervals, and detects unfused elementwise chains."
+            "Zero-GPU CPU dry-run of a PyTorch/Triton/CUDA file or inline snippet across calibrated "
+            "B200, H200, H100, A100, and L40S curves. Catches shape/dtype crashes, computes VRAM/OOM risk, "
+            "step latency with 95% CIs, and unfused elementwise chains. Executes trusted Python under FakeTensorMode (set ast_only=true for static parsing)."
         ),
-        "annotations": _ro_annotations("Zero-GPU PyTorch/Triton/CUDA Dry-Run"),
+        "annotations": _trace_annotations("Zero-GPU PyTorch/Triton/CUDA Dry-Run"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -405,6 +429,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "filename": {"type": "string", "description": "Filename extension hint for inline code (default: model.py)."},
                 "dtype": {"type": "string", "enum": ["bf16", "fp16", "fp8", "fp32"], "default": "bf16"},
                 "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
+                "shape": {"type": "string", "description": "Input tensor shape spec (e.g. '4,512,4096' or '4,512:int64') for plain nn.Module files without get_inputs()."},
                 "batch": {"type": "integer"},
                 "seq": {"type": "integer"},
                 "m": {"type": "integer"},
@@ -436,11 +461,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "sol_headroom",
         "title": "Speed-of-Light Headroom Oracle",
         "description": (
-            "Compute Speed-of-Light (SOL) hardware headroom and a stop_optimizing budget decision for a PyTorch "
-            "or CUDA workload. Tells AI coding agents whether further kernel tuning has real headroom or whether "
-            "the workload is already near H200 physical limits."
+            "Compute Speed-of-Light (SOL) hardware headroom and a stop_optimizing budget decision across "
+            "B200, H200, H100, A100, or L40S. Tells agents whether kernel tuning has real headroom or is near physical limits. "
+            "Executes trusted Python under FakeTensorMode (set ast_only=true for static parsing)."
         ),
-        "annotations": _ro_annotations("Speed-of-Light (SOL) Optimization Budget"),
+        "annotations": _trace_annotations("Speed-of-Light (SOL) Optimization Budget"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -449,12 +474,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "filename": {"type": "string", "default": "model.py"},
                 "dtype": {"type": "string", "default": "bf16"},
                 "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
+                "shape": {"type": "string", "description": "Input tensor shape spec (e.g. '4,512,4096' or '4,512:int64')."},
                 "batch": {"type": "integer"},
                 "seq": {"type": "integer"},
                 "m": {"type": "integer"},
                 "n": {"type": "integer"},
                 "k": {"type": "integer"},
                 "backward": {"type": "boolean", "default": False},
+                "entry": {"type": "string"},
+                "ast_only": {"type": "boolean", "default": False},
                 "stop_threshold_pct": {"type": "number", "default": 85.0},
             },
         },
@@ -476,10 +504,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "diff_variants",
         "title": "Noise-Aware Variant Diff",
         "description": (
-            "Compare baseline vs candidate implementations (files or inline code) on CPU with H200 6% hardware "
-            "noise-floor abstention, peak VRAM/OOM diff, fusion chain diff, fleet $/month impact, and optional CI gate checks."
+            "Compare baseline vs candidate implementations (files or inline code) on CPU with a 6% hardware "
+            "noise-floor abstention, peak VRAM/OOM diff, fusion chain diff, fleet $/month impact, and optional CI gate checks. "
+            "Executes trusted Python under FakeTensorMode (set ast_only=true for static parsing)."
         ),
-        "annotations": _ro_annotations("Baseline vs Candidate GPU Diff"),
+        "annotations": _trace_annotations("Baseline vs Candidate GPU Diff"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -491,9 +520,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "after_filename": {"type": "string", "default": "after.py"},
                 "dtype": {"type": "string", "default": "bf16"},
                 "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
+                "shape": {"type": "string", "description": "Input tensor shape spec (e.g. '4,512,4096')."},
                 "batch": {"type": "integer"},
                 "seq": {"type": "integer"},
                 "backward": {"type": "boolean", "default": False},
+                "entry": {"type": "string"},
+                "ast_only": {"type": "boolean", "default": False},
                 "fleet_gpus": {"type": "integer", "default": 8},
                 "max_latency_regression_pct": {"type": "number"},
                 "max_vram_gb": {"type": "number"},
@@ -590,8 +622,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "predict_op",
         "title": "GPU Operator Predictor",
         "description": (
-            "Simulate a single GPU operator (gemm, attention, moe, elementwise, allreduce) on calibrated "
-            "H200/H100/A100/L40S physics models with 95% confidence intervals and bottleneck breakdown."
+            "Simulate a single GPU operator (gemm, attention, moe, elementwise, allreduce) on bare-metal "
+            "calibrated B200/H200/H100/A100/L40S physics models with 95% CIs and bottleneck breakdown."
         ),
         "annotations": _ro_annotations("Calibrated GPU Operator Simulator"),
         "inputSchema": {
@@ -645,14 +677,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "size_workload",
         "title": "Multi-GPU LLM Sizer",
         "description": (
-            "Compare H200, H100, A100, and L40S configurations for an LLM serving workload (VRAM fit, "
-            "KV-cache budget, TTFT, tok/s/user, hourly cost, and $/1M tokens)."
+            "Compare B200, H200, H100, A100, and L40S configurations for any built-in LLM alias or live "
+            "HuggingFace org/model (fetches ~2 KB config.json only, zero weights): VRAM fit, KV budget, TTFT, tok/s/user, and $/1M tokens."
         ),
-        "annotations": _ro_annotations("Multi-GPU LLM Workload Sizing"),
+        "annotations": _hf_annotations("Multi-GPU LLM Workload Sizing"),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "model": {"type": "string", "default": "llama-3-70b"},
+                "model": {"type": "string", "default": "llama-3-70b", "description": "Built-in alias (e.g. llama-3-70b) or public HuggingFace repo ID (e.g. Qwen/Qwen2.5-72B-Instruct, deepseek-ai/DeepSeek-V3)."},
                 "dtype": {"type": "string"},
                 "users": {"type": "integer", "default": 8},
                 "context_len": {"type": "integer", "default": 8192},
@@ -675,15 +707,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "certify_receipt",
         "title": "Cloud GPU Hardware Certifier",
         "description": (
-            "Verify a bare-metal verify_h200.py JSON receipt: checks SHA-256 integrity, HBM3e bandwidth, "
-            "thermal soak droop, ECC SBE/DBE deltas, PCIe/Disk I/O, and scores simulator accuracy (MAPE/tau)."
+            "Verify a bare-metal verify_gpu.py JSON receipt (B200/H200/H100/A100/L40S): checks SHA-256 integrity, "
+            "cold-L2 memory bandwidth, 60s thermal soak droop, ECC deltas, PCIe/Disk I/O, and simulator accuracy (MAPE/tau)."
         ),
         "annotations": _ro_annotations("Bare-Metal GPU Receipt Certifier"),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "receipt_path": {"type": "string", "description": "Path to local verify_h200.py JSON receipt (stdio mode)."},
-                "receipt": {"type": "object", "description": "Inline verify_h200.py JSON receipt object (remote HTTP mode)."},
+                "receipt_path": {"type": "string", "description": "Path to local verify_gpu.py JSON receipt (stdio mode)."},
+                "receipt": {"type": "object", "description": "Inline verify_gpu.py JSON receipt object (remote HTTP mode)."},
                 "include_sim_comparison": {"type": "boolean", "default": True},
             },
         },
@@ -702,10 +734,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "advise_workload",
         "title": "Cross-GPU Pareto Advisor",
         "description": (
-            "Evaluate a PyTorch/Triton/CUDA script across B200, H200, H100, A100, and L40S on CPU "
-            "to rank VRAM fit, latency, Pareto frontier, and lowest $/1M steps."
+            "Evaluate a PyTorch/Triton/CUDA script across bare-metal calibrated B200, H200, H100, A100, and L40S on CPU "
+            "to rank VRAM fit, latency, Pareto frontier, and lowest $/1M steps. Executes trusted Python under FakeTensorMode (set ast_only=true for static parsing)."
         ),
-        "annotations": _ro_annotations("Cross-GPU Cost/Latency Advisor"),
+        "annotations": _trace_annotations("Cross-GPU Cost/Latency Advisor"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -714,10 +746,17 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "filename": {"type": "string", "default": "model.py"},
                 "dtype": {"type": "string", "default": "bf16"},
                 "gpus": {"type": "array", "items": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"]}},
+                "shape": {"type": "string", "description": "Input tensor shape spec (e.g. '4,512,4096')."},
+                "batch": {"type": "integer"},
+                "seq": {"type": "integer"},
+                "steps": {"type": "integer", "default": 1000},
                 "backward": {"type": "boolean", "default": False},
+                "entry": {"type": "string"},
+                "ast_only": {"type": "boolean", "default": False},
                 "optimize": {"type": "string", "enum": ["cost", "latency"], "default": "cost"},
                 "max_latency_ms": {"type": "number"},
                 "max_hourly_usd": {"type": "number"},
+                "hourly_rates": {"type": "object", "additionalProperties": {"type": "number"}},
             },
         },
         "outputSchema": {
@@ -736,14 +775,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "serve_sla",
         "title": "LLM Serving SLA Simulator",
         "description": (
-            "Simulate continuous-batching vLLM/SGLang serving (KV-cache OOM cliff, TTFT, TPOT, "
-            "tok/s/user, and $/1M output tokens) across concurrency sweeps."
+            "Simulate continuous-batching vLLM/SGLang serving (KV-cache OOM cliff, TTFT, TPOT, tok/s/user, and $/1M output tokens) "
+            "for any built-in LLM alias or live HuggingFace org/model (fetches ~2 KB config.json only, zero weights)."
         ),
-        "annotations": _ro_annotations("Continuous-Batching LLM Serving Simulator"),
+        "annotations": _hf_annotations("Continuous-Batching LLM Serving Simulator"),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "model": {"type": "string", "default": "llama-3-70b"},
+                "model": {"type": "string", "default": "llama-3-70b", "description": "Built-in alias or public HuggingFace repo ID (e.g. Qwen/Qwen2.5-72B-Instruct, Qwen/Qwen3-235B-A22B)."},
                 "gpu": {"type": "string", "enum": ["b200", "h200", "h100", "a100", "l40s"], "default": "h200"},
                 "tp": {"type": "integer", "default": 1},
                 "dtype": {"type": "string"},
@@ -751,8 +790,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "prompt_len": {"type": "integer", "default": 4096},
                 "output_len": {"type": "integer", "default": 512},
                 "engine": {"type": "string", "enum": ["vllm", "sglang"], "default": "vllm"},
+                "concurrencies": {"type": "array", "items": {"type": "integer"}},
                 "max_ttft_ms": {"type": "number", "default": 1000.0},
                 "max_tpot_ms": {"type": "number", "default": 50.0},
+                "params_b": {"type": "number"},
             },
         },
         "outputSchema": {
@@ -798,7 +839,7 @@ RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
     {
         "uri": "gpudyno://calibration/packs",
         "name": "Stack-Versioned Calibration Packs",
-        "description": "Validation status (bare-metal blind-validated vs analytical), MAPE, Kendall tau, and stack versions per GPU SKU.",
+        "description": "Bare-metal validation status (B200, H200, H100, A100, L40S), MAPE, Kendall tau, and stack versions per GPU SKU.",
         "mimeType": "application/json",
     },
 ]
