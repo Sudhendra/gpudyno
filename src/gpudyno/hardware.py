@@ -195,10 +195,11 @@ class H200Spec:
 H200_SXM = H200Spec()
 
 # NVIDIA B200 SXM (Blackwell, 180GB HBM3e, 8.0 TB/s peak, native FP4 Tensor Cores)
+# Calibrated from bare-metal RunPod NVIDIA B200 (data/real_b200_runpod.json, torch 2.9.1+cu128)
 B200_SXM = H200Spec(
     name="NVIDIA B200 SXM (180GB HBM3e)",
     arch="sm_100a (Blackwell)",
-    calibration_status="analytical_pending_calibration",
+    calibration_status="bare_metal_calibrated",
     sm_count=148,
     l2_cache_bytes=126 * 1024 * 1024,
     hbm_capacity_gb=180.0,
@@ -207,8 +208,9 @@ B200_SXM = H200Spec(
     base_sm_clock_mhz=1200.0,
     max_sm_clock_mhz=1965.0,
     sustained_sm_clock_mhz=1830.0,
-    mem_clock_mhz=4000.0,
+    mem_clock_mhz=3996.0,
     tdp_watts=1000.0,
+    empty_graph_replay_us=5.38,
     peak_tflops={
         "nvfp4": 9000.0,
         "fp8": 4500.0,
@@ -220,56 +222,71 @@ B200_SXM = H200Spec(
         "fp64": 40.0,
     },
     sustained_tflops={
-        "nvfp4": 6400.0,
-        "fp8": 3350.0,
-        "int8": 3350.0,
-        "bf16": 1720.0,
-        "fp16": 1720.0,
-        "tf32": 860.0,
+        "nvfp4": 6000.0,
+        "fp8": 3250.0,
+        "int8": 3250.0,
+        "bf16": 1625.0,
+        "fp16": 1625.0,
+        "tf32": 815.0,
         "fp32": 72.0,
         "fp64": 36.0,
     },
+    # Derived directly from bare-metal B200 cold-L2 SM streaming probe (16 MiB .. 2 GiB)
     cold_hbm_curve=(
-        (1 * 1024 * 1024, 3.10),
-        (8 * 1024 * 1024, 4.40),
-        (32 * 1024 * 1024, 5.45),
-        (66 * 1024 * 1024, 6.10),
-        (128 * 1024 * 1024, 6.65),
-        (256 * 1024 * 1024, 7.05),
-        (512 * 1024 * 1024, 7.28),
-        (1024 * 1024 * 1024, 7.42),
-        (2048 * 1024 * 1024, 7.50),
+        (1 * 1024 * 1024, 1.15),
+        (8 * 1024 * 1024, 1.55),
+        (16 * 1024 * 1024, 1.82),
+        (66 * 1024 * 1024, 4.68),
+        (128 * 1024 * 1024, 5.60),
+        (256 * 1024 * 1024, 6.45),
+        (512 * 1024 * 1024, 7.10),
+        (1024 * 1024 * 1024, 7.37),
+        (2048 * 1024 * 1024, 7.52),
         (4096 * 1024 * 1024, 7.55),
     ),
 )
 
-# NVIDIA H100 SXM5 (80GB HBM3, 3.35 TB/s peak): same Hopper GH100 compute die, slower HBM3
+# NVIDIA H100 SXM5 (80GB HBM3, 3.35 TB/s peak): same Hopper GH100 compute die, 50 MiB L2, HBM3
+# Calibrated from bare-metal RunPod NVIDIA H100 80GB HBM3 (data/real_h100_runpod.json, torch 2.9.1+cu128)
 H100_SXM = H200Spec(
     name="NVIDIA H100 SXM5 (80GB HBM3)",
     arch="sm_90a (Hopper GH100)",
-    calibration_status="analytical_pending_calibration",
+    calibration_status="bare_metal_calibrated",
+    l2_cache_bytes=50 * 1024 * 1024,
     hbm_capacity_gb=80.0,
     hbm_peak_tb_s=3.35,
     mem_clock_mhz=2619.0,
+    empty_graph_replay_us=9.25,
+    sustained_tflops={
+        "fp8": 1510.0,
+        "bf16": 775.0,
+        "fp16": 775.0,
+        "tf32": 388.0,
+        "fp32": 60.0,
+        "fp64": 31.0,
+        "nvfp4": 775.0,
+        "int8": 1510.0,
+    },
+    # Derived directly from bare-metal H100 SXM5 cold-L2 SM streaming probe (16 MiB .. 2 GiB)
     cold_hbm_curve=(
-        (1 * 1024 * 1024, 1.45),
-        (8 * 1024 * 1024, 2.02),
-        (32 * 1024 * 1024, 2.42),
-        (66 * 1024 * 1024, 2.65),
-        (128 * 1024 * 1024, 2.92),
-        (256 * 1024 * 1024, 3.04),
-        (512 * 1024 * 1024, 3.14),
-        (1024 * 1024 * 1024, 3.17),
-        (2048 * 1024 * 1024, 3.20),
-        (4096 * 1024 * 1024, 3.21),
+        (1 * 1024 * 1024, 1.15),
+        (16 * 1024 * 1024, 1.62),
+        (66 * 1024 * 1024, 2.59),
+        (128 * 1024 * 1024, 2.90),
+        (256 * 1024 * 1024, 3.08),
+        (512 * 1024 * 1024, 3.20),
+        (1024 * 1024 * 1024, 3.26),
+        (2048 * 1024 * 1024, 3.29),
+        (4096 * 1024 * 1024, 3.30),
     ),
 )
 
 # NVIDIA A100 80GB SXM4 (Ampere, 2.04 TB/s HBM2e, 312 TF/s BF16)
+# Calibrated from bare-metal RunPod NVIDIA A100-SXM4-80GB (data/real_a100_runpod.json, torch 2.9.1+cu128)
 A100_SXM = H200Spec(
     name="NVIDIA A100 80GB SXM4",
     arch="sm_80 (Ampere)",
-    calibration_status="analytical_pending_calibration",
+    calibration_status="bare_metal_calibrated",
     sm_count=108,
     l2_cache_bytes=40 * 1024 * 1024,
     hbm_capacity_gb=80.0,
@@ -280,23 +297,28 @@ A100_SXM = H200Spec(
     sustained_sm_clock_mhz=1350.0,
     mem_clock_mhz=1593.0,
     tdp_watts=400.0,
+    empty_graph_replay_us=14.03,
     peak_tflops={"fp8": 312.0, "bf16": 312.0, "fp16": 312.0, "tf32": 156.0, "fp32": 19.5, "nvfp4": 312.0, "int8": 624.0},
-    sustained_tflops={"fp8": 255.0, "bf16": 255.0, "fp16": 255.0, "tf32": 130.0, "fp32": 18.0, "nvfp4": 255.0, "int8": 510.0},
+    sustained_tflops={"fp8": 268.0, "bf16": 268.0, "fp16": 268.0, "tf32": 135.0, "fp32": 18.0, "nvfp4": 268.0, "int8": 536.0},
+    # Derived directly from bare-metal A100 SXM4 cold-L2 SM streaming probe (16 MiB .. 2 GiB)
     cold_hbm_curve=(
-        (1 * 1024 * 1024, 0.90),
-        (16 * 1024 * 1024, 1.35),
-        (66 * 1024 * 1024, 1.62),
-        (256 * 1024 * 1024, 1.78),
-        (1024 * 1024 * 1024, 1.85),
-        (4096 * 1024 * 1024, 1.88),
+        (1 * 1024 * 1024, 0.72),
+        (16 * 1024 * 1024, 1.06),
+        (66 * 1024 * 1024, 1.51),
+        (128 * 1024 * 1024, 1.69),
+        (512 * 1024 * 1024, 1.87),
+        (1024 * 1024 * 1024, 1.88),
+        (2048 * 1024 * 1024, 1.89),
+        (4096 * 1024 * 1024, 1.90),
     ),
 )
 
-# NVIDIA L40S 48GB PCIe (Ada Lovelace, 0.864 TB/s GDDR6, 362 TF/s BF16, 733 TF/s FP8)
+# NVIDIA L40S 48GB PCIe (Ada Lovelace, 0.864 TB/s GDDR6, 350W TDP)
+# Calibrated from bare-metal RunPod NVIDIA L40S (data/real_l40s_runpod.json, torch 2.9.1+cu128)
 L40S_PCIE = H200Spec(
     name="NVIDIA L40S 48GB PCIe",
     arch="sm_89 (Ada Lovelace)",
-    calibration_status="analytical_pending_calibration",
+    calibration_status="bare_metal_calibrated",
     sm_count=142,
     l2_cache_bytes=96 * 1024 * 1024,
     hbm_capacity_gb=48.0,
@@ -307,15 +329,19 @@ L40S_PCIE = H200Spec(
     sustained_sm_clock_mhz=2350.0,
     mem_clock_mhz=2250.0,
     tdp_watts=350.0,
+    empty_graph_replay_us=7.22,
     peak_tflops={"fp8": 733.0, "bf16": 362.0, "fp16": 362.0, "tf32": 183.0, "fp32": 91.6, "nvfp4": 362.0, "int8": 733.0},
-    sustained_tflops={"fp8": 580.0, "bf16": 295.0, "fp16": 295.0, "tf32": 150.0, "fp32": 80.0, "nvfp4": 295.0, "int8": 580.0},
+    sustained_tflops={"fp8": 420.0, "bf16": 225.0, "fp16": 225.0, "tf32": 120.0, "fp32": 72.0, "nvfp4": 225.0, "int8": 420.0},
+    # Derived directly from bare-metal L40S cold-L2 SM streaming probe (16 MiB .. 2 GiB)
     cold_hbm_curve=(
-        (1 * 1024 * 1024, 0.45),
-        (16 * 1024 * 1024, 0.65),
-        (66 * 1024 * 1024, 0.74),
-        (256 * 1024 * 1024, 0.78),
-        (1024 * 1024 * 1024, 0.80),
-        (4096 * 1024 * 1024, 0.81),
+        (1 * 1024 * 1024, 0.48),
+        (16 * 1024 * 1024, 0.66),
+        (66 * 1024 * 1024, 0.67),
+        (128 * 1024 * 1024, 0.68),
+        (512 * 1024 * 1024, 0.70),
+        (1024 * 1024 * 1024, 0.71),
+        (2048 * 1024 * 1024, 0.72),
+        (4096 * 1024 * 1024, 0.73),
     ),
 )
 

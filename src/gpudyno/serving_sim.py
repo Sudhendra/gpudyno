@@ -484,7 +484,7 @@ def simulate_llm_serving_sla(
         f"PagedAttention KV budget: {available_kv_gb:.1f} GB available ({kv_per_req_gb:.3f} GB/req at {seq_total} ctx, {kv_dt.upper()}).",
         f"KV-cache OOM cliff: up to {max_before_oom} concurrent requests before eviction/OOM.",
     ]
-    if hw.calibration_status != "bare_metal_blind_validated":
+    if hw.calibration_status not in ("bare_metal_blind_validated", "bare_metal_calibrated"):
         notes.append(f"{hw.name} uses analytical curve pending bare-metal verify_gpu.py calibration.")
 
     if max_before_oom == 0:

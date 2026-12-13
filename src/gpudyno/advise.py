@@ -309,11 +309,19 @@ def advise_file(
             f"({best.step_us:.1f} us/step, ${best.total_hourly_usd:.2f}/hr){sav_note}."
         )
 
-    analytical_skus = [o.gpu_key.upper() for o in options if o.calibration_status != "bare_metal_blind_validated"]
+    analytical_skus = [
+        o.gpu_key.upper()
+        for o in options
+        if o.calibration_status not in ("bare_metal_blind_validated", "bare_metal_calibrated")
+    ]
     if analytical_skus:
         notes.append(
-            f"Calibration note: H200 SXM is blind-validated on bare metal (5.03% MAPE); "
-            f"{', '.join(analytical_skus)} curves are analytical pending bare-metal verify_gpu.py calibration."
+            f"Calibration note: {', '.join(analytical_skus)} curves are analytical pending bare-metal verify_gpu.py calibration."
+        )
+    else:
+        notes.append(
+            "Calibration note: All 5 SKUs are backed by bare-metal RunPod receipts "
+            "(H200 blind-validated 5.03% MAPE; B200/H100/A100/L40S probe-calibrated on PyTorch 2.9.1+cu128 with held-out Llama-3 8B blocks)."
         )
 
     return FleetAdviceReport(

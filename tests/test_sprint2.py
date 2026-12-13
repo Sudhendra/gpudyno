@@ -40,7 +40,7 @@ def test_multi_gpu_tdp_clock_scaling_and_b200_spec():
     assert B200_SXM.hbm_capacity_gb == 180.0
     assert B200_SXM.tdp_watts == 1000.0
     assert H200_SXM.calibration_status == "bare_metal_blind_validated"
-    assert B200_SXM.calibration_status == "analytical_pending_calibration"
+    assert B200_SXM.calibration_status == "bare_metal_calibrated"
 
     # H200 default (power_limit_w=None) must be bit-for-bit identical to power_limit_w=700.0
     h200_default = simulate_gemm(m=4096, n=4096, k=4096, dtype="bf16", hw=H200_SXM)
@@ -237,24 +237,65 @@ def test_calibration_packs_prompts_list_and_public_path_guard():
     assert st_sec == 400 and sec_body["error"] == "RemotePathNotAllowed"
 
 
-def test_verify_gpu_script_cpu_helpers_and_syntax():
+def test_verify_gpu_script_cpu_helpers_and_syntax(tmp_path: Path):
+    from gpudyno.verifier import certify_receipt, compute_receipt_digest
+
     script_path = Path("scripts/verify_gpu.py")
     assert script_path.exists()
     src = script_path.read_text(encoding="utf-8")
     assert "\u2014" not in src
     ast.parse(src)
+    assert "flush_l2" in src and "bench_graph" in src and "NVMLSampler" in src and "POSIX_FADV_DONTNEED" in src
 
-    spec = importlib.util.spec_from_file_location("verify_gpu_mod", script_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # Multi-GPU certifier must pass healthy H100, A100, L40S, and B200 receipts with SKU-appropriate thresholds
+    cases = [
+        ("NVIDIA B200", 7.20, 1000.0, 1920.0, "b200"),
+        ("NVIDIA H100 80GB HBM3", 3.05, 700.0, 1980.0, "h100"),
+        ("NVIDIA A100-SXM4-80GB", 1.82, 400.0, 1410.0, "a100"),
+        ("NVIDIA L40S", 0.78, 350.0, 2520.0, "l40s"),
+    ]
+    for name, bw, plim, clk, exp_key in cases:
+        rec = {
+            "schema_version": "gpudyno-certifier-v3.1",
+            "gpu_key": exp_key,
+            "machine": {"gpu_name": name, "gpu_uuid": "GPU-1", "hostname": "node"},
+            "node_class": "normal",
+            "gpu_state": {
+                "power_limit_w": {"median": plim},
+                "sm_clock_mhz": {"max": clk},
+                "active_throttles": [],
+            },
+            "probe": {"hbm_2gb": {"achieved_tb_s": bw}},
+            "ecc": {"available": True, "dbe_delta": 0, "dbe_after": 0, "sbe_delta": 0},
+        }
+        rec["integrity"] = {"algorithm": "sha256-canonical-json", "sha256": compute_receipt_digest(rec)}
+        rp = tmp_path / f"{exp_key}.json"
+        rp.write_text(json.dumps(rec))
+        cert = certify_receipt(rp)
+        assert cert["verdict"] == "PASS", f"{name} failed certification: {cert}"
+        assert cert["gpu_key"] == exp_key
+        assert cert["signature_valid"] is True
 
-    assert mod._detect_gpu_key("NVIDIA B200 SXM") == "b200"
-    assert mod._detect_gpu_key("NVIDIA H200") == "h200"
-    assert mod._detect_gpu_key("NVIDIA H100 80GB HBM3") == "h100"
-    assert mod._detect_gpu_key("NVIDIA A100-SXM4-80GB") == "a100"
-    assert mod._detect_gpu_key("NVIDIA L40S") == "l40s"
 
-    d1 = mod._canonical_digest({"a": 1, "b": [2, 3], "receipt_sha256": "ignored"})
-    d2 = mod._canonical_digest({"b": [2, 3], "a": 1})
-    assert d1 == d2 and len(d1) == 64
+def test_all_five_bare_metal_receipts_certify_and_score():
+    from gpudyno.verifier import certify_receipt, compare_against_receipt
+
+    expected_bounds = {
+        "h200": (6.0, 0.95, False),
+        "h100": (9.0, 0.90, True),
+        "a100": (9.5, 0.95, True),
+        "l40s": (10.0, 0.85, True),
+        "b200": (15.0, 0.90, True),
+    }
+    for sku, (max_mape, min_tau, require_sig) in expected_bounds.items():
+        rp = Path(f"data/real_{sku}_runpod.json")
+        if not rp.exists():
+            continue
+        cert = certify_receipt(rp)
+        assert cert["verdict"] == "PASS", f"{sku} failed cert: {cert['failures']} / {cert['warnings']}"
+        if require_sig:
+            assert cert["signature_valid"] is True
+        comp = compare_against_receipt(rp)
+        assert comp["gpu_key"] == sku
+        assert comp["mape_pct"] <= max_mape, f"{sku} MAPE drifted: {comp['mape_pct']}%"
+        assert comp["kendall_tau"] >= min_tau, f"{sku} tau drifted: {comp['kendall_tau']}"

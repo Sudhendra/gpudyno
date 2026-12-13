@@ -81,24 +81,29 @@ sample_unfused_block.py  priority=HIGH  (NVIDIA H200 SXM (141GB HBM3e) | pytorch
 
 ---
 
-## Blind H200 SXM Validation
+## Bare-Metal Validation Across 5 NVIDIA GPUs
 
-Validated blindly against a rented bare-metal NVIDIA H200 SXM (`data/real_h200_runpod.json`, 13 workloads including 2 held-out Llama-3 8B Transformer blocks):
+Every supported GPU SKU (`H200`, `H100`, `A100`, `L40S`, `B200`) ships with a signed bare-metal RunPod receipt in `data/real_<sku>_runpod.json` (12-13 workloads each, including 2 held-out Llama-3 8B Transformer blocks never used during calibration):
 
-| Metric | Result |
-| :--- | :--- |
-| Mean Absolute Percentage Error (MAPE) | **5.03%** |
-| Median APE | **3.74%** |
-| Rank correlation (Kendall tau) | **0.974** |
-| 95% CI coverage | **84.6%** |
-| Held-out Llama-3 8B block (fused RMSNorm) | Predicted `1,370.93 us` vs Measured `1,382.93 us` (**-0.9%**, in 95% CI) |
-| Held-out Llama-3 8B block (unfused RMSNorm) | Predicted `1,520.05 us` vs Measured `1,558.50 us` (**-2.5%**, in 95% CI) |
+| GPU SKU | Status | Overall MAPE | Median APE | Kendall tau | Held-out Llama-3 8B Fused | Held-out Llama-3 8B Unfused | Certifier (60s soak) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **NVIDIA H200 SXM** (141GB) | Blind validated | **5.03%** | **3.74%** | **0.974** | **-0.9%** (`1,371` vs `1,383 us`) | **-2.5%** (`1,520` vs `1,559 us`) | PASS (Grade A) |
+| **NVIDIA H100 SXM5** (80GB) | Bare-metal calibrated | **7.71%** | **3.99%** | **0.923** | **+1.1%** (`1,424` vs `1,409 us`) | **-0.2%** (`1,663` vs `1,666 us`) | PASS (Grade A, 60s soak) |
+| **NVIDIA A100 SXM4** (80GB) | Bare-metal calibrated | **8.10%** | **5.67%** | **1.000** | **+0.7%** (`4,012` vs `3,984 us`) | **-9.4%** (`4,537` vs `5,007 us`) | PASS (Grade A, 60s soak) |
+| **NVIDIA L40S PCIe** (48GB) | Bare-metal calibrated | **8.85%** | **6.62%** | **0.897** | **+5.9%** (`4,806` vs `4,537 us`) | **+15.5%** (`5,381` vs `4,660 us`) | PASS (Grade A, 60s soak) |
+| **NVIDIA B200 SXM** (180GB) | Bare-metal calibrated | **13.56%** | **8.32%** | **0.916** | **-13.3%** (`701` vs `809 us`) | **-14.0%** (`824` vs `958 us`) | PASS (Grade A, 60s soak) |
 
-Reproduce locally on CPU:
+> **Honest stack note:** B200 GEMMs and HBM3e streams all land within **0.1% to 3.8%** of bare-metal measurements. The larger B200/H100 `q=4096` SDPA prefill residual is a real software-stack difference in PyTorch 2.9.1+cu128 (where `enable_gqa=True` falls back from FlashAttention-3 / Blackwell TMA attention). We keep the clean physics model and report it transparently rather than fitting away a library dispatch gap.
+
+Reproduce any GPU locally on CPU:
 
 ```bash
 gpudyno compare data/real_h200_runpod.json
-gpudyno certify data/real_h200_runpod.json
+gpudyno compare data/real_h100_runpod.json
+gpudyno compare data/real_a100_runpod.json
+gpudyno compare data/real_l40s_runpod.json
+gpudyno compare data/real_b200_runpod.json
+gpudyno certify data/real_b200_runpod.json
 ```
 
 ![gpudyno Closed-Loop Architecture](docs/assets/architecture.svg)

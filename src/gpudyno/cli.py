@@ -895,7 +895,12 @@ def cmd_advise(
     for o in rep.options:
         mark = "[green]*[/green]" if o.gpu_key == rep.recommended_gpu else " "
         pareto = "[cyan]YES[/cyan]" if o.pareto_optimal else "[dim]no[/dim]"
-        cal = "[green]bare-metal[/green]" if o.calibration_status == "bare_metal_blind_validated" else "[dim]analytical[/dim]"
+        if o.calibration_status == "bare_metal_blind_validated":
+            cal = "[green]blind-val[/green]"
+        elif o.calibration_status == "bare_metal_calibrated":
+            cal = "[cyan]calibrated[/cyan]"
+        else:
+            cal = "[dim]analytical[/dim]"
         t.add_row(
             f"{mark} {o.gpu_key.upper()}",
             f"{o.min_gpus}x",
@@ -929,7 +934,12 @@ def cmd_packs(
     t.add_column("TAU", justify="right")
     t.add_column("STACK")
     for p in packs:
-        st = "[green]validated[/green]" if p.status == "bare_metal_blind_validated" else "[yellow]analytical[/yellow]"
+        if p.status == "bare_metal_blind_validated":
+            st = "[green]blind-val[/green]"
+        elif p.status == "bare_metal_calibrated":
+            st = "[cyan]calibrated[/cyan]"
+        else:
+            st = "[yellow]analytical[/yellow]"
         mape = f"{p.validated_mape_pct:.2f}%" if p.validated_mape_pct is not None else "-"
         tau = f"{p.kendall_tau:.3f}" if p.kendall_tau is not None else "-"
         t.add_row(p.gpu_key.upper(), p.pack_id, st, mape, tau, f"torch {p.pytorch_version} / CUDA {p.cuda_version}")
