@@ -1,5 +1,7 @@
 # gpudyno
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sudhendra-gpudyno-cd36a051/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sudhendra-gpudyno-cd36a051)
+
 **Predict GPU performance on your CPU.**
 
 Trace PyTorch models and Triton or CUDA kernels, size GPU fleets, catch VRAM and latency regressions in CI, and check cloud GPU health before you rent a GPU.
