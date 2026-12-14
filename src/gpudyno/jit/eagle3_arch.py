@@ -557,7 +557,7 @@ class LoRALinear(nn.Module):
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.base_layer(x)
+        out = self.base_layer(x.to(self.base_layer.weight.dtype))
         if not self.enabled:
             return out
         x_f = self.dropout(x).to(self.lora_A.dtype)

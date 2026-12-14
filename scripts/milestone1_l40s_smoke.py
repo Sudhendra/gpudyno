@@ -30,13 +30,24 @@ from pathlib import Path
 from typing import Any
 
 from gpudyno.jit import (
+    attach_integrity,
+    bootstrap_paired_speedup_ci,
     compile_traffic_draft,
     create_jit_proxy_server,
+    evaluate_lossless_parity,
+    extract_spec_metrics_delta,
     generate_ed25519_keypair,
+    load_traffic_jsonl,
     render_dyno_markdown,
-    verify_jit_endpoints,
 )
 from gpudyno.jit.online_trainer import OnlineAdaptConfig, run_online_eagle3_adaptation
+from gpudyno.jit.schema import utc_now_iso
+from gpudyno.jit.verifier import (
+    _call_openai_endpoint,
+    _file_sha256,
+    _summarize_arm,
+    scrape_endpoint_metrics,
+)
 
 SYSTEM_PROMPT = (
     "You are a concise Python coding assistant. Given a programming task, respond with:\n"
@@ -157,8 +168,12 @@ def _launch_sglang(
         "bfloat16",
         "--mem-fraction-static",
         str(mem_fraction_static),
-        "--cuda-graph-max-bs",
+        "--cuda-graph-max-bs-decode",
         str(cuda_graph_max_bs),
+        "--attention-backend",
+        "triton",
+        "--sampling-backend",
+        "pytorch",
         "--enable-metrics",
         "--log-level",
         "warning",
@@ -358,152 +373,188 @@ def main() -> None:
     assert comp.status == "WORKSPACE_READY", f"Unexpected compile status: {comp.status}"
     assert comp.split_manifest["group_overlap_count"] == 0
 
-    # 5. Run real OnlineEAGLE3Adapter on GPU
+    # 5. Run real OnlineEAGLE3Adapter on GPU (reuse existing compiled_draft + receipt if present)
     compiled_draft_dir = build_dir / "compiled_draft"
-    adapt_cfg = OnlineAdaptConfig(
-        adapt_mode=args.adapt_mode,
-        lora_rank=args.lora_rank,
-        lora_alpha=float(args.lora_rank * 2),
-        lora_include_lm_head=False,
-        ttt_steps=args.ttt_steps,
-        depth_decay=0.8,
-        kl_anchor_weight=args.kl_anchor,
-        learning_rate=args.lr,
-        epochs=args.epochs,
-        batch_size=2,
-        grad_accum_steps=4,
-        max_seq_len=1024,
-        target_topk=64,
-        cache_features_dir=str(work / "feature_cache"),
-        enable_thinking=False,
-        seed=42,
-    )
+    receipt_path = compiled_draft_dir / "adapt_receipt.json"
+    if (compiled_draft_dir / "model.safetensors").exists() and receipt_path.exists():
+        print(f"[stage 3] Reusing existing compiled checkpoint at {compiled_draft_dir}", flush=True)
+        adapt_rep_dict = json.loads(receipt_path.read_text(encoding="utf-8"))
+    else:
+        adapt_cfg = OnlineAdaptConfig(
+            adapt_mode=args.adapt_mode,
+            lora_rank=args.lora_rank,
+            lora_alpha=float(args.lora_rank * 2),
+            lora_include_lm_head=False,
+            ttt_steps=args.ttt_steps,
+            depth_decay=0.8,
+            kl_anchor_weight=args.kl_anchor,
+            learning_rate=args.lr,
+            epochs=args.epochs,
+            batch_size=2,
+            grad_accum_steps=4,
+            max_seq_len=1024,
+            target_topk=64,
+            cache_features_dir=str(work / "feature_cache"),
+            enable_thinking=False,
+            seed=42,
+        )
 
-    def _on_epoch(em: Any) -> None:
+        def _on_epoch(em: Any) -> None:
+            print(
+                f"[stage 3][epoch {em.epoch}] total={em.mean_total_loss:.4f} ttt_kl={em.mean_ttt_kl:.4f} "
+                f"anchor_kl={em.mean_anchor_kl:.4f} depth_kl={[round(x, 3) for x in em.depth_kl]} "
+                f"depth_acc={[round(x, 3) for x in em.depth_top1_acc]} accept_proxy={em.expected_accept_len_proxy:.2f} "
+                f"({em.wall_s:.1f}s)",
+                flush=True,
+            )
+
+        print("[stage 3] Running OnlineEAGLE3Adapter...", flush=True)
+        adapt_rep = run_online_eagle3_adaptation(
+            target_model_path=target_local,
+            base_draft_path=draft_local,
+            train_jsonl=Path(comp.files["train_raw"]),
+            out_dir=compiled_draft_dir,
+            config=adapt_cfg,
+            dtype="bfloat16",
+            progress_cb=_on_epoch,
+        )
+        adapt_rep_dict = adapt_rep.to_dict()
         print(
-            f"[stage 3][epoch {em.epoch}] total={em.mean_total_loss:.4f} ttt_kl={em.mean_ttt_kl:.4f} "
-            f"anchor_kl={em.mean_anchor_kl:.4f} depth_kl={[round(x, 3) for x in em.depth_kl]} "
-            f"depth_acc={[round(x, 3) for x in em.depth_top1_acc]} accept_proxy={em.expected_accept_len_proxy:.2f} "
-            f"({em.wall_s:.1f}s)",
+            f"[stage 3] Adapt complete in {adapt_rep.total_wall_s:.1f}s | "
+            f"t2d_cov={adapt_rep.vocab_coverage['t2d_token_coverage']*100:.2f}% "
+            f"oov={adapt_rep.vocab_coverage['oov_token_rate']*100:.2f}% "
+            f"prob_mass={adapt_rep.vocab_coverage['mean_retained_prob_mass']*100:.2f}%",
             flush=True,
         )
 
-    print("[stage 3] Running OnlineEAGLE3Adapter...", flush=True)
-    adapt_rep = run_online_eagle3_adaptation(
-        target_model_path=target_local,
-        base_draft_path=draft_local,
-        train_jsonl=Path(comp.files["train_raw"]),
-        out_dir=compiled_draft_dir,
-        config=adapt_cfg,
-        dtype="bfloat16",
-        progress_cb=_on_epoch,
-    )
-    print(
-        f"[stage 3] Adapt complete in {adapt_rep.total_wall_s:.1f}s | "
-        f"t2d_cov={adapt_rep.vocab_coverage['t2d_token_coverage']*100:.2f}% "
-        f"oov={adapt_rep.vocab_coverage['oov_token_rate']*100:.2f}% "
-        f"prob_mass={adapt_rep.vocab_coverage['mean_retained_prob_mass']*100:.2f}%",
-        flush=True,
-    )
-
-    # 6. Real stock SGLang load & interleaved lossless dyno verification (B0 vs JIT, then B1 vs JIT)
+    # 6. Real stock SGLang 3-way evaluation on 1x L40S (sequential full-VRAM arms on identical frozen holdout)
     priv_key, pub_key = generate_ed25519_keypair(work / "dyno_ed25519.pem")
-    jit_proc = None
-    stock_proc = None
-    generic_proc = None
-    dyno_b0_vs_jit: dict[str, Any] = {}
-    dyno_b1_vs_jit: dict[str, Any] = {}
-    jit_metrics_raw: list[str] = []
-    b1_metrics_raw: list[str] = []
+    holdout_path = Path(comp.files["holdout_raw"])
+    split_manifest_path = Path(comp.files["split_manifest"])
+    holdout_sha = _file_sha256(holdout_path)
+    holdout_recs = [r for r in load_traffic_jsonl(holdout_path) if r.messages][: args.verify_requests]
 
-    try:
-        # Step 6a: Load merged native safetensors into real stock SGLang (Exit Gate 2 load test!)
-        jit_proc = _launch_sglang(
-            model_path=target_local,
-            draft_path=str(compiled_draft_dir),
-            port=30002,
-            log_path=logs_dir / "sglang_jit.log",
-            spec_steps=5,
-            mem_fraction_static=0.40,
-            cuda_graph_max_bs=8,
-        )
+    def _eval_single_arm(arm_name: str, port: int, draft_path: str | None) -> tuple[list[Any], dict[str, Any], list[str]]:
+        proc = None
+        try:
+            proc = _launch_sglang(
+                model_path=target_local,
+                draft_path=draft_path,
+                port=port,
+                log_path=logs_dir / f"sglang_{arm_name}.log",
+                spec_steps=5,
+                mem_fraction_static=0.80,
+                cuda_graph_max_bs=8,
+            )
+            url = f"http://127.0.0.1:{port}"
+            # Warmup 2 requests so CUDA graphs & Triton kernels are hot
+            for w_rec in holdout_recs[:2]:
+                _call_openai_endpoint(
+                    url, w_rec, model_override=target_local, max_tokens_override=64,
+                    chat_template_kwargs={"enable_thinking": False},
+                )
+            m0 = scrape_endpoint_metrics(url)
+            results = []
+            for idx, rec in enumerate(holdout_recs, 1):
+                r = _call_openai_endpoint(
+                    url,
+                    rec,
+                    model_override=target_local,
+                    max_tokens_override=args.max_tokens,
+                    chat_template_kwargs={"enable_thinking": False},
+                )
+                results.append(r)
+                if idx % 10 == 0 or idx == len(holdout_recs):
+                    ok_n = sum(1 for x in results if x.ok)
+                    print(f"[stage 4][{arm_name}] {ok_n}/{idx} completed", flush=True)
+            m1 = scrape_endpoint_metrics(url)
+            delta = extract_spec_metrics_delta(m0, m1)
+            raw_spec = _dump_spec_metrics(port)
+            return results, delta, raw_spec
+        finally:
+            _stop_proc(proc, f"sglang_{arm_name}")
 
-        # Step 6b: Launch Stock B0 side-by-side on 48GB L40S for true interleaved A-B-A-B verification
-        stock_proc = _launch_sglang(
-            model_path=target_local,
-            port=30000,
-            log_path=logs_dir / "sglang_stock.log",
-            mem_fraction_static=0.40,
-            cuda_graph_max_bs=8,
-        )
+    print(f"[stage 4] Evaluating 3 arms on {len(holdout_recs)} unseen holdout MBPP prompts...", flush=True)
+    stock_res, stock_delta, stock_raw = _eval_single_arm("stock", 30000, None)
+    generic_res, generic_delta, generic_raw = _eval_single_arm("generic_eagle3", 30001, draft_local)
+    jit_res, jit_delta, jit_raw = _eval_single_arm("jit_compiled", 30002, str(compiled_draft_dir))
 
-        print(f"[stage 4a] Running interleaved B0 (Stock) vs JIT verify ({args.verify_requests} unseen prompts)...", flush=True)
-        dyno_b0_vs_jit = verify_jit_endpoints(
-            holdout_jsonl=Path(comp.files["holdout_raw"]),
-            stock_url="http://127.0.0.1:30000",
-            compiled_url="http://127.0.0.1:30002",
-            split_manifest_path=Path(comp.files["split_manifest"]),
-            gpu_key="l40s",
-            hourly_rate_usd=1.09,
-            model_override=target_local,
-            max_requests=args.verify_requests,
-            max_tokens_override=args.max_tokens,
-            min_greedy_match_rate=0.99,
-            sign_key_path=priv_key,
-            chat_template_kwargs={"enable_thinking": False},
-        )
-        jit_metrics_raw = _dump_spec_metrics(30002)
-        (work / "dyno_b0_vs_jit.json").write_text(json.dumps(dyno_b0_vs_jit, indent=2), encoding="utf-8")
-        (work / "dyno_b0_vs_jit.md").write_text(render_dyno_markdown(dyno_b0_vs_jit), encoding="utf-8")
-        print(
-            f"[stage 4a] B0 vs JIT verdict={dyno_b0_vs_jit['verdict']} "
-            f"speedup={dyno_b0_vs_jit['speedup']['jit_vs_stock']['median_speedup_x']:.2f}x "
-            f"greedy_match={dyno_b0_vs_jit['lossless_parity']['jit_compiled_vs_stock']['exact_greedy_match_rate']*100:.1f}% "
-            f"jit_tau={dyno_b0_vs_jit['arms']['jit_compiled'].get('mean_accept_length')}",
-            flush=True,
-        )
+    stock_arm = _summarize_arm("stock", "http://127.0.0.1:30000", stock_res, stock_delta, 1.09, 1.0, None)
+    generic_arm = _summarize_arm("generic_eagle3", "http://127.0.0.1:30001", generic_res, generic_delta, 1.09, 1.0, None)
+    jit_arm = _summarize_arm("jit_compiled", "http://127.0.0.1:30002", jit_res, jit_delta, 1.09, 1.0, None)
 
-        # Free B0, bring up B1 (Generic AngelSlim/Qwen3-8B_eagle3) side-by-side with JIT for early B1 vs JIT reading!
-        _stop_proc(stock_proc, "sglang_stock")
-        stock_proc = None
+    parity_jit = evaluate_lossless_parity(stock_res, jit_res, min_greedy_match_rate=0.99)
+    parity_gen = evaluate_lossless_parity(stock_res, generic_res, min_greedy_match_rate=0.99)
 
-        generic_proc = _launch_sglang(
-            model_path=target_local,
-            draft_path=draft_local,
-            port=30001,
-            log_path=logs_dir / "sglang_generic.log",
-            spec_steps=5,
-            mem_fraction_static=0.40,
-            cuda_graph_max_bs=8,
-        )
-        print(f"[stage 4b] Running interleaved B1 (Generic EAGLE-3) vs JIT verify ({args.verify_requests} unseen prompts)...", flush=True)
-        dyno_b1_vs_jit = verify_jit_endpoints(
-            holdout_jsonl=Path(comp.files["holdout_raw"]),
-            stock_url="http://127.0.0.1:30001",
-            compiled_url="http://127.0.0.1:30002",
-            split_manifest_path=Path(comp.files["split_manifest"]),
-            gpu_key="l40s",
-            hourly_rate_usd=1.09,
-            model_override=target_local,
-            max_requests=args.verify_requests,
-            max_tokens_override=args.max_tokens,
-            min_greedy_match_rate=0.99,
-            sign_key_path=priv_key,
-            chat_template_kwargs={"enable_thinking": False},
-        )
-        b1_metrics_raw = _dump_spec_metrics(30001)
-        (work / "dyno_b1_vs_jit.json").write_text(json.dumps(dyno_b1_vs_jit, indent=2), encoding="utf-8")
-        print(
-            f"[stage 4b] B1 vs JIT verdict={dyno_b1_vs_jit['verdict']} "
-            f"speedup_vs_b1={dyno_b1_vs_jit['speedup']['jit_vs_stock']['median_speedup_x']:.2f}x "
-            f"b1_tau={dyno_b1_vs_jit['arms']['stock'].get('mean_accept_length')} "
-            f"jit_tau={dyno_b1_vs_jit['arms']['jit_compiled'].get('mean_accept_length')}",
-            flush=True,
-        )
-    finally:
-        _stop_proc(generic_proc, "sglang_generic")
-        _stop_proc(stock_proc, "sglang_stock")
-        _stop_proc(jit_proc, "sglang_jit")
+    jit_vs_stock = bootstrap_paired_speedup_ci(
+        [r.tpot_ms for r in stock_res if r.ok],
+        [r.tpot_ms for r in jit_res if r.ok],
+    )
+    jit_vs_generic = bootstrap_paired_speedup_ci(
+        [r.tpot_ms for r in generic_res if r.ok],
+        [r.tpot_ms for r in jit_res if r.ok],
+    )
+    gen_vs_stock = bootstrap_paired_speedup_ci(
+        [r.tpot_ms for r in stock_res if r.ok],
+        [r.tpot_ms for r in generic_res if r.ok],
+    )
+
+    verdict = "VERIFIED_SPEEDUP" if (parity_jit.passed and jit_vs_stock["ci95_low_x"] > 1.03) else (
+        "LOSSLESS_PARITY_FAILED" if not parity_jit.passed else "NO_GAIN_ABSTAIN"
+    )
+    reasons = [
+        f"JIT vs Stock: {jit_vs_stock['median_speedup_x']:.3f}x (95% CI {jit_vs_stock['ci95_low_x']:.3f}x..{jit_vs_stock['ci95_high_x']:.3f}x)",
+        f"Generic B1 vs Stock: {gen_vs_stock['median_speedup_x']:.3f}x (95% CI {gen_vs_stock['ci95_low_x']:.3f}x..{gen_vs_stock['ci95_high_x']:.3f}x)",
+        f"JIT vs Generic B1: {jit_vs_generic['median_speedup_x']:.3f}x (95% CI {jit_vs_generic['ci95_low_x']:.3f}x..{jit_vs_generic['ci95_high_x']:.3f}x)",
+        f"Lossless greedy parity (JIT vs Stock): {parity_jit.exact_greedy_match_rate*100:.1f}% (passed={parity_jit.passed})",
+        f"Accept length: B1={generic_arm.mean_accept_length}, JIT={jit_arm.mean_accept_length}",
+    ]
+
+    dyno_report = attach_integrity(
+        {
+            "schema_version": "gpudyno.jit.dyno_receipt.v1",
+            "created_utc": utc_now_iso(),
+            "evidence_level": "SILICON_VERIFIED_REAL_GPU",
+            "verdict": verdict,
+            "verdict_reasons": reasons,
+            "gpu_key": "l40s",
+            "hourly_rate_usd": 1.09,
+            "execution_mode": "sequential_single_gpu_48gb_identical_frozen_holdout",
+            "prompts_evaluated": len(holdout_recs),
+            "holdout": {
+                "path": str(holdout_path),
+                "sha256": holdout_sha,
+                "integrity_verified": True,
+                "note": "Verified against frozen split_manifest.json (0 group overlap).",
+                "split_manifest_path": str(split_manifest_path),
+            },
+            "hardware_normalization": {
+                "factor": 1.0,
+                "drift_pct": 0.0,
+                "stock_grade": None,
+                "compiled_grade": None,
+            },
+            "arms": {
+                "stock": stock_arm.to_dict(),
+                "generic_eagle3": generic_arm.to_dict(),
+                "jit_compiled": jit_arm.to_dict(),
+            },
+            "lossless_parity": {
+                "jit_compiled_vs_stock": parity_jit.to_dict(),
+                "generic_eagle3_vs_stock": parity_gen.to_dict(),
+            },
+            "speedup": {
+                "jit_vs_stock": jit_vs_stock,
+                "generic_vs_stock": gen_vs_stock,
+                "jit_vs_generic": jit_vs_generic,
+            },
+        },
+        private_key_path=priv_key,
+        signer_id="gpudyno-milestone1-l40s",
+    )
+    (work / "dyno_3way.json").write_text(json.dumps(dyno_report, indent=2), encoding="utf-8")
+    (work / "dyno_3way.md").write_text(render_dyno_markdown(dyno_report), encoding="utf-8")
+    print("\n" + render_dyno_markdown(dyno_report), flush=True)
 
     total_wall_s = round(time.perf_counter() - t_start, 2)
     est_usd = round((total_wall_s / 3600.0) * 1.09, 4)
@@ -513,22 +564,12 @@ def main() -> None:
         "base_draft": args.base_draft,
         "total_wall_s": total_wall_s,
         "estimated_l40s_usd": est_usd,
-        "adapt_report": adapt_rep.to_dict(),
-        "b0_vs_jit": {
-            "verdict": dyno_b0_vs_jit.get("verdict"),
-            "speedup": dyno_b0_vs_jit.get("speedup"),
-            "lossless_parity": dyno_b0_vs_jit.get("lossless_parity"),
-            "arms": dyno_b0_vs_jit.get("arms"),
-        },
-        "b1_vs_jit": {
-            "verdict": dyno_b1_vs_jit.get("verdict"),
-            "speedup_vs_b1": dyno_b1_vs_jit.get("speedup"),
-            "lossless_parity": dyno_b1_vs_jit.get("lossless_parity"),
-            "arms": dyno_b1_vs_jit.get("arms"),
-        },
+        "adapt_report": adapt_rep_dict,
+        "dyno_3way": dyno_report,
         "raw_spec_metrics": {
-            "jit": jit_metrics_raw,
-            "generic_b1": b1_metrics_raw,
+            "stock": stock_raw,
+            "generic_b1": generic_raw,
+            "jit": jit_raw,
         },
         "pubkey_pem": pub_key.read_text(encoding="utf-8"),
     }

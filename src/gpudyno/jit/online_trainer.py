@@ -22,7 +22,7 @@ import random
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -638,11 +638,16 @@ def tokenize_traffic_record(
             add_generation_prompt=False,
             **ct_kwargs,
         )
-        # Handle transformers >=4.49 returning BatchEncoding dicts when return_dict=True
-        if isinstance(prompt_ids, dict):
+        # Handle transformers >=4.49 / 5.x returning BatchEncoding (UserDict / Mapping)
+        if isinstance(prompt_ids, Mapping) or hasattr(prompt_ids, "input_ids"):
             prompt_ids = prompt_ids["input_ids"]
-        if isinstance(full_ids, dict):
+        if isinstance(full_ids, Mapping) or hasattr(full_ids, "input_ids"):
             full_ids = full_ids["input_ids"]
+        # Unwrap accidental batch dim [[...]] if present
+        if prompt_ids and isinstance(prompt_ids[0], (list, tuple)):
+            prompt_ids = prompt_ids[0]
+        if full_ids and isinstance(full_ids[0], (list, tuple)):
+            full_ids = full_ids[0]
         prompt_ids = list(prompt_ids)
         full_ids = list(full_ids)
         # Guard against template prefix mismatch (e.g. Qwen3 <think> auto-insertion)
@@ -752,7 +757,7 @@ class OnlineEAGLE3Adapter:
         trainable_params, total_params = self._prepare_trainable_parameters()
         vocab_stats = compute_vocab_coverage(samples)
 
-        model_dtype = next(p.dtype for p in self.draft_model.parameters() if p.is_floating_point())
+        model_dtype = self.draft_model.norm.weight.dtype
         opt_params = [p for p in self.draft_model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(
             opt_params,
@@ -952,7 +957,7 @@ def run_online_eagle3_adaptation(
         cache_file = cdir / f"eagle3_features_{ckey}.pt"
         if cache_file.exists():
             cached = torch.load(str(cache_file), map_location="cpu", weights_only=False)
-            if isinstance(cached, dict) and "samples" in cached and "embed_weight" in cached:
+            if isinstance(cached, dict) and cached.get("samples") and "embed_weight" in cached:
                 samples = cached["samples"]
                 ew = cached["embed_weight"].to(device=dev, dtype=torch_dtype)
                 embed_tokens = nn.Embedding.from_pretrained(ew, freeze=True)
@@ -1004,7 +1009,7 @@ def run_online_eagle3_adaptation(
                 prepared.append(tap.extract_sample(ids, mask, is_replay=True, store_dtype=torch_dtype))
 
         samples = prepared
-        if cache_file is not None:
+        if cache_file is not None and samples:
             torch.save(
                 {"samples": samples, "embed_weight": embed_tokens.weight.detach().cpu()},
                 str(cache_file),
