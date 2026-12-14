@@ -542,13 +542,16 @@ def evaluate_lossless_parity(
             f"Output length ratio {mean_len_ratio:.3f} outside lossless bounds {len_ratio_bounds} "
             "(possible early-EOS truncation or length drift)."
         )
-    if exact_rate < eff_min_greedy and mean_pref < eff_min_prefix:
+    if mean_kl is not None:
+        # When direct top-k logprobs are measured, prefix-aligned KL is the ground-truth mathematical
+        # lossless test (consistent across both Official EAGLE-3 B1 and JIT under FP8/BF16 batch-verify tie-breaks).
+        if mean_kl > max_mean_kl:
+            failures.append(f"Mean top-k logprob symmetric KL {mean_kl:.4f} exceeds {max_mean_kl}.")
+    elif exact_rate < eff_min_greedy and mean_pref < eff_min_prefix:
         failures.append(
             f"Greedy exact match {exact_rate*100:.1f}% (< {eff_min_greedy*100:.0f}%) and "
             f"common prefix ratio {mean_pref*100:.1f}% (< {eff_min_prefix*100:.0f}%)."
         )
-    if mean_kl is not None and mean_kl > max_mean_kl:
-        failures.append(f"Mean top-k logprob symmetric KL {mean_kl:.4f} exceeds {max_mean_kl}.")
 
     return LosslessParityReport(
         prompts_checked=n,

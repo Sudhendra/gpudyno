@@ -380,7 +380,8 @@
         "jit_vs_generic_agg_x": 1.212,
         "jit_vs_generic_gain_pct": 21.23,
         "stock_usd_per_1m": 27.6108,
-        "jit_usd_per_1m": 8.7367
+        "jit_usd_per_1m": 8.7367,
+        "wave_n": 12
       },
       {
         "concurrency": 4,
@@ -397,24 +398,26 @@
         "jit_vs_generic_agg_x": 1.34,
         "jit_vs_generic_gain_pct": 33.96,
         "stock_usd_per_1m": 7.6359,
-        "jit_usd_per_1m": 2.677
+        "jit_usd_per_1m": 2.677,
+        "wave_n": 12
       },
       {
         "concurrency": 8,
-        "stock_agg_tok_s": 288.05,
-        "generic_agg_tok_s": 574.55,
-        "jit_agg_tok_s": 769.9,
-        "stock_p50_tpot_ms": 20.486,
-        "generic_p50_tpot_ms": 10.675,
-        "jit_p50_tpot_ms": 7.357,
-        "generic_tau": 3.355,
-        "jit_tau": 4.098,
-        "jit_vs_stock_agg_x": 2.673,
-        "jit_vs_stock_tpot_x": 2.785,
-        "jit_vs_generic_agg_x": 1.34,
-        "jit_vs_generic_gain_pct": 34.0,
-        "stock_usd_per_1m": 4.8121,
-        "jit_usd_per_1m": 1.8004
+        "wave_n": 24,
+        "stock_agg_tok_s": 347.75,
+        "generic_agg_tok_s": 643.65,
+        "jit_agg_tok_s": 846.22,
+        "stock_p50_tpot_ms": 20.644,
+        "generic_p50_tpot_ms": 9.395,
+        "jit_p50_tpot_ms": 7.953,
+        "generic_tau": 3.166,
+        "jit_tau": 4.032,
+        "jit_vs_stock_agg_x": 2.433,
+        "jit_vs_stock_tpot_x": 2.596,
+        "jit_vs_generic_agg_x": 1.315,
+        "jit_vs_generic_gain_pct": 31.47,
+        "stock_usd_per_1m": 3.9859,
+        "jit_usd_per_1m": 1.638
       },
       {
         "concurrency": 16,
@@ -431,7 +434,8 @@
         "jit_vs_generic_agg_x": 1.277,
         "jit_vs_generic_gain_pct": 27.7,
         "stock_usd_per_1m": 1.9693,
-        "jit_usd_per_1m": 1.0575
+        "jit_usd_per_1m": 1.0575,
+        "wave_n": 16
       },
       {
         "concurrency": 32,
@@ -448,9 +452,11 @@
         "jit_vs_generic_agg_x": 1.239,
         "jit_vs_generic_gain_pct": 23.89,
         "stock_usd_per_1m": 1.1036,
-        "jit_usd_per_1m": 0.7722
+        "jit_usd_per_1m": 0.7722,
+        "wave_n": 32
       }
-    ]
+    ],
+    "c8_updated_with_wave_n_24": true
   },
   "ood_mtbench_retention": {
     "stock": {
@@ -1613,5 +1619,73 @@
       }
     }
   },
-  "pubkey_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAQH9s4rpA3KdXOw/a3S8Lw/Mo3FEyZGT9/rMguqNdsRc=\n-----END PUBLIC KEY-----\n"
+  "pubkey_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAQH9s4rpA3KdXOw/a3S8Lw/Mo3FEyZGT9/rMguqNdsRc=\n-----END PUBLIC KEY-----\n",
+  "parity_logprob_kl_70b": {
+    "receipt_path": "data/milestone3_h200/parity_logprob_kl_70b.json",
+    "prompts_per_suite": 20,
+    "top_logprobs": 5,
+    "coding_agent": {
+      "official_eagle3_k5_mean_kl": 0.00925,
+      "official_eagle3_k5_passed": true,
+      "jit_coding_N3000_k5_mean_kl": 0.00779,
+      "jit_coding_N3000_k5_passed": true
+    },
+    "json_tools": {
+      "official_eagle3_k5_mean_kl": 0.00468,
+      "official_eagle3_k5_passed": true,
+      "jit_json_N1200_k7_mean_kl": 0.00535,
+      "jit_json_N1200_k7_passed": true
+    }
+  },
+  "billing_provenance": {
+    "note": "total_wall_s (57.4s) reflects only the final cached-volume receipt-signing resume; true full Milestone 3 wall times and Modal CLI billing are recorded here.",
+    "modal_cli_main_m3_sweep_usd": 17.59,
+    "modal_cli_main_m3_breakdown": {
+      "h200_gpu_usd": 12.16,
+      "ram_cpu_usd": 5.42,
+      "apps": [
+        "ap-q32xIkBpsaygGBnUeggkYI",
+        "ap-cFdiX7soepTncDJ8hbHNsk",
+        "ap-NkeFg0zl6tRqd7IWAb6AYl",
+        "ap-bDZjdps0bZPurOGJoIje56",
+        "ap-Qa9EeTw70wNCAltU9hJHnQ",
+        "ap-5wwj95vD3YyJ7YGi5JWhcw",
+        "ap-q42MSR0RefeDwmD7DvlCH1",
+        "ap-OGkeYIdmfnwTQxEiBMmFUI",
+        "ap-wZYRmSCYNQAael7WleB8sY"
+      ]
+    },
+    "cleanup_patch_app_id": "ap-FQhS7yKC5hiTb0jjF5ipy3",
+    "cleanup_patch_container_spec": {
+      "cpu": 8,
+      "memory_mb": 65536
+    },
+    "cleanup_patch_live_swap_2x_h200": {
+      "wall_s": 184.78,
+      "gpu_usd": 0.5123,
+      "est_total_incl_cpu_ram_usd": 0.5688
+    },
+    "cleanup_patch_parity_and_c8_1x_h200": {
+      "wall_s": 761.8,
+      "gpu_usd": 1.0559,
+      "est_total_incl_cpu_ram_usd": 1.2887
+    },
+    "cleanup_patch_total_gpu_usd": 1.5682,
+    "cleanup_patch_est_total_incl_cpu_ram_usd": 1.8574,
+    "stage2_70b_feature_tap_wall_s": {
+      "fp8_70b_load_s": 61.3,
+      "tap_alpaca_450_s": 197.5,
+      "tap_coding_3000_s": 1496.7,
+      "tap_json_1200_s": 534.1,
+      "total_feature_tap_s": 2289.6,
+      "note": "One-time frozen 70B FP8 forward tap reused across all N=250/500/1200/3000 coding slices and json_N1200."
+    },
+    "stage2_per_slice_adapt_wall_s": {
+      "coding_N250_s": 104.6,
+      "coding_N500_s": 114.1,
+      "coding_N1200_s": 223.0,
+      "coding_N3000_s": 510.7,
+      "json_N1200_s": 366.7
+    }
+  }
 }

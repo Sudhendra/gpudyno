@@ -1439,9 +1439,9 @@ def run_milestone3_h200(
 @app.function(
     image=image,
     gpu="H200:2",
-    cpu=16,
-    memory=131072,
-    timeout=600,  # Hard auto-shutdown cap: 10 min max (expected ~3 min = ~$0.50)
+    cpu=8,
+    memory=65536,
+    timeout=600,  # Hard auto-shutdown cap: 10 min max (expected ~3 min = ~$0.55)
     volumes={"/vol": vol},
     secrets=[modal.Secret.from_name("huggingface")],
 )
@@ -1532,6 +1532,7 @@ def run_live_blue_green_swap() -> dict[str, Any]:
                     "max_tokens": 160,
                     "temperature": 0.0,
                     "stream": True,
+                    "stream_options": {"include_usage": True},
                 }
             ).encode("utf-8")
             req = urllib.request.Request(
@@ -1542,7 +1543,9 @@ def run_live_blue_green_swap() -> dict[str, Any]:
             )
             t_req = time.perf_counter()
             ttft_ms: float | None = None
-            chunks = 0
+            sse_chunks = 0
+            completion_tokens = 0
+            text_parts: list[str] = []
             saw_done = False
             status = 0
             err = None
@@ -1558,27 +1561,43 @@ def run_live_blue_green_swap() -> dict[str, Any]:
                             saw_done = True
                             break
                         evt = json.loads(ds)
-                        delta = ((evt.get("choices") or [{}])[0]).get("delta") or {}
-                        if delta.get("content"):
-                            if ttft_ms is None:
-                                ttft_ms = (time.perf_counter() - t_req) * 1000.0
-                            chunks += 1
+                        usage = evt.get("usage")
+                        if isinstance(usage, dict) and usage.get("completion_tokens"):
+                            completion_tokens = int(usage["completion_tokens"])
+                        choices = evt.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            delta = choices[0].get("delta") or {}
+                            piece = delta.get("content")
+                            if piece:
+                                if ttft_ms is None:
+                                    ttft_ms = (time.perf_counter() - t_req) * 1000.0
+                                text_parts.append(str(piece))
+                                sse_chunks += 1
             except Exception as exc:
                 err = str(exc)
             total_ms = (time.perf_counter() - t_req) * 1000.0
+            full_text = "".join(text_parts)
+            usage_source = "sse_usage"
+            if completion_tokens <= 0:
+                completion_tokens = max(sse_chunks, int(round(len(full_text) / 3.8))) if full_text else sse_chunks
+                usage_source = "char_fallback"
             decode_ms = max(0.1, total_ms - (ttft_ms or 0.0))
-            tpot_ms = decode_ms / max(chunks - 1, 1) if chunks > 1 else total_ms
+            tpot_ms = decode_ms / max(completion_tokens - 1, 1) if completion_tokens > 1 else total_ms
+            tok_s = completion_tokens / max(total_ms / 1000.0, 1e-6)
             return {
                 "idx": idx,
                 "phase": phase_hint,
                 "ts_done_utc": utc_now_iso(),
                 "status": status,
                 "saw_done": saw_done,
-                "chunks": chunks,
+                "sse_chunks": sse_chunks,
+                "completion_tokens": completion_tokens,
+                "usage_source": usage_source,
+                "total_ms": round(total_ms, 2),
                 "ttft_ms": round(ttft_ms, 2) if ttft_ms else None,
                 "tpot_ms": round(tpot_ms, 2),
-                "tok_s": round(chunks / max(total_ms / 1000.0, 1e-6), 2),
-                "ok": (status == 200 and saw_done and chunks > 0 and err is None),
+                "tok_s": round(tok_s, 2),
+                "ok": (status == 200 and saw_done and completion_tokens > 0 and err is None),
                 "error": err,
             }
 
@@ -1623,6 +1642,8 @@ def run_live_blue_green_swap() -> dict[str, Any]:
         post_mean_tpot = round(sum(x["tpot_ms"] for x in post_logs) / max(len(post_logs), 1), 2)
         pre_mean_toks = round(sum(x["tok_s"] for x in pre_logs) / max(len(pre_logs), 1), 2)
         post_mean_toks = round(sum(x["tok_s"] for x in post_logs) / max(len(post_logs), 1), 2)
+        pre_mean_wall = round(sum(x["total_ms"] for x in pre_logs) / max(len(pre_logs), 1), 2)
+        post_mean_wall = round(sum(x["total_ms"] for x in post_logs) / max(len(post_logs), 1), 2)
 
         wall_s = round(time.perf_counter() - t0, 2)
         report = {
@@ -1634,11 +1655,14 @@ def run_live_blue_green_swap() -> dict[str, Any]:
             "total_sse_streams": len(all_logs),
             "dropped_sse_requests": dropped,
             "swap_receipt": swap_rcpt.to_dict(),
+            "pre_swap_blue_stock_mean_wall_ms": pre_mean_wall,
+            "post_swap_green_jit_mean_wall_ms": post_mean_wall,
             "pre_swap_blue_stock_mean_tpot_ms": pre_mean_tpot,
             "post_swap_green_jit_mean_tpot_ms": post_mean_tpot,
             "pre_swap_blue_stock_mean_tok_s": pre_mean_toks,
             "post_swap_green_jit_mean_tok_s": post_mean_toks,
             "live_tpot_speedup_x": round(pre_mean_tpot / max(post_mean_tpot, 1e-6), 3),
+            "live_tok_s_speedup_x": round(post_mean_toks / max(pre_mean_toks, 1e-6), 3),
             "stream_logs": all_logs,
         }
         (work / "live_blue_green_swap_proof.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -1646,7 +1670,9 @@ def run_live_blue_green_swap() -> dict[str, Any]:
         print(
             f"[swap] DONE: dropped={dropped}/{len(all_logs)} drained={swap_rcpt.drained_cleanly} "
             f"inflight_at_swap={swap_rcpt.inflight_on_old_at_swap} "
-            f"Blue={pre_mean_toks} tok/s ({pre_mean_tpot}ms) -> Green={post_mean_toks} tok/s ({post_mean_tpot}ms)",
+            f"Blue={pre_mean_toks} tok/s ({pre_mean_tpot}ms, {pre_mean_wall}ms wall) -> "
+            f"Green={post_mean_toks} tok/s ({post_mean_tpot}ms, {post_mean_wall}ms wall) "
+            f"[{report['live_tok_s_speedup_x']}x tok/s, {report['live_tpot_speedup_x']}x TPOT]",
             flush=True,
         )
         return report
@@ -1657,19 +1683,266 @@ def run_live_blue_green_swap() -> dict[str, Any]:
         m2._stop_proc(proc_green, "swap_green")
 
 
+@app.function(
+    image=image,
+    gpu="H200",
+    cpu=8,
+    memory=65536,
+    timeout=900,  # Hard auto-shutdown cap: 15 min max (expected ~5-6 min = ~$0.55)
+    volumes={"/vol": vol},
+    secrets=[modal.Secret.from_name("huggingface")],
+)
+def run_m3_cleanup_patch() -> dict[str, Any]:
+    """Lean 1x H200 patch (~5-6 min):
+      (a) 20-prompt `top_logprobs=5` 70B FP8 parity KL audit (Coding K=5 + JSON K=7), Ed25519 signed.
+      (b) Clean `c=8` concurrency measurement with `wave_n=24` (3 full waves of 8) across Stock/B1/JIT.
+    """
+    from huggingface_hub import snapshot_download
+
+    sys.path.insert(0, "/workspace/gpudyno/src")
+    sys.path.insert(0, "/workspace/gpudyno/scripts")
+
+    import milestone2_l40s_proof as m2
+    from gpudyno.jit import (
+        SpecMetricsPoller,
+        attach_integrity,
+        evaluate_lossless_parity,
+        load_traffic_jsonl,
+        measure_concurrency_point,
+    )
+    from gpudyno.jit.schema import utc_now_iso
+    from gpudyno.jit.verifier import SingleRequestResult, _call_openai_endpoint, _summarize_arm
+    from gpudyno.verifier import certify_receipt
+
+    t0 = time.perf_counter()
+    work = Path("/vol/m3_run")
+    logs_dir = work / "logs"
+    target_local = snapshot_download(TARGET_MODEL_ID)
+    b1_draft_path = str(work / "base_draft_b1_sglang")
+    jit_coding_path = str(work / "draft_coding_N3000")
+    jit_json_path = str(work / "draft_json_N1200")
+    priv_key = work / "m3_ed25519.pem"
+    assert priv_key.exists(), f"Missing Ed25519 signing key at {priv_key}"
+
+    hw_probe_p = work / "hw_probe_receipt.json"
+    hw_grade = "A (Full-Speed H200 SXM)"
+    if hw_probe_p.exists():
+        c_obj = certify_receipt(hw_probe_p)
+        hw_cert = c_obj.to_dict() if hasattr(c_obj, "to_dict") else dict(c_obj)  # type: ignore[arg-type]
+        hw_grade = str(hw_cert.get("grade") or hw_cert.get("overall_grade") or hw_grade)
+
+    coding_holdout = [r for r in load_traffic_jsonl(work / "build_coding_agent" / "holdout.jsonl") if r.messages]
+    json_holdout = [r for r in load_traffic_jsonl(work / "build_json_tools" / "holdout.jsonl") if r.messages]
+    coding_20 = coding_holdout[:20]
+    json_20 = json_holdout[:20]
+    coding_wave24 = coding_holdout[:24]
+
+    def _run_boot(
+        arm_key: str,
+        port: int,
+        draft_path: str | None,
+        spec_steps: int,
+        logprob_suites: dict[str, list[Any]],
+        run_c8_wave24: bool = False,
+    ) -> tuple[dict[str, tuple[list[SingleRequestResult], Any]], dict[str, Any] | None]:
+        proc = None
+        lp_out: dict[str, tuple[list[SingleRequestResult], Any]] = {}
+        c8_pt: dict[str, Any] | None = None
+        try:
+            proc = _launch_sglang_70b(
+                model_path=target_local,
+                draft_path=draft_path,
+                port=port,
+                log_path=logs_dir / f"sglang_patch_{arm_key}_K{spec_steps}.log",
+                spec_steps=spec_steps,
+                mem_fraction_static=0.85,
+                cuda_graph_max_bs=32,
+            )
+            url = f"http://127.0.0.1:{port}"
+            for w_rec in coding_20[:2]:
+                _call_openai_endpoint(url, w_rec, model_override=target_local, max_tokens_override=48)
+
+            for sname, recs in logprob_suites.items():
+                res_list: list[SingleRequestResult] = []
+                ts = time.perf_counter()
+                with SpecMetricsPoller(url, interval_s=1.5) as poller:
+                    for rec in recs:
+                        res_list.append(
+                            _call_openai_endpoint(
+                                url,
+                                rec,
+                                model_override=target_local,
+                                max_tokens_override=160,
+                                request_logprobs=True,
+                            )
+                        )
+                delta = poller.delta()
+                arm = _summarize_arm(arm_key, url, res_list, delta, H200_HOURLY_RATE_USD, 1.0, hw_grade)
+                lp_out[sname] = (res_list, arm)
+                print(
+                    f"[patch][lp][{sname}][{arm_key} K={spec_steps}] ok={sum(r.ok for r in res_list)}/{len(res_list)} "
+                    f"tok/s={arm.mean_tok_s:.2f} tau={arm.mean_accept_length} ({time.perf_counter()-ts:.1f}s)",
+                    flush=True,
+                )
+
+            if run_c8_wave24:
+                pt, _ = measure_concurrency_point(
+                    arm_name=arm_key,
+                    endpoint_url=url,
+                    records=coding_wave24,
+                    concurrency=8,
+                    hourly_rate_usd=H200_HOURLY_RATE_USD,
+                    model_override=target_local,
+                    max_tokens_override=200,
+                    warmup_requests=1,
+                )
+                c8_pt = pt.to_dict()
+                print(
+                    f"[patch][c=8 wave=24][{arm_key}] agg={pt.aggregate_tok_s:.2f} tok/s "
+                    f"user={pt.per_user_mean_tok_s:.2f} tok/s p50_tpot={pt.p50_tpot_ms:.2f}ms "
+                    f"tau={pt.mean_accept_length} $/1M=${pt.usd_per_1m_output_tokens:.3f}",
+                    flush=True,
+                )
+            return lp_out, c8_pt
+        finally:
+            m2._stop_proc(proc, f"patch_{arm_key}_K{spec_steps}")
+
+    stock_lp, stock_c8 = _run_boot(
+        "stock_70b_fp8", 30000, None, 5, {"coding_agent": coding_20, "json_tools": json_20}, run_c8_wave24=True
+    )
+    b1_lp, b1_c8 = _run_boot(
+        "b1_generic_k5", 30001, b1_draft_path, 5, {"coding_agent": coding_20, "json_tools": json_20}, run_c8_wave24=True
+    )
+    jit_c_lp, jit_c8 = _run_boot(
+        "jit_coding_N3000", 30002, jit_coding_path, 5, {"coding_agent": coding_20}, run_c8_wave24=True
+    )
+    jit_j_lp, _ = _run_boot(
+        "jit_json_N1200_K7", 30002, jit_json_path, 7, {"json_tools": json_20}, run_c8_wave24=False
+    )
+
+    p_c_b1 = evaluate_lossless_parity(stock_lp["coding_agent"][0], b1_lp["coding_agent"][0], min_greedy_match_rate=0.95)
+    p_c_jit = evaluate_lossless_parity(
+        stock_lp["coding_agent"][0], jit_c_lp["coding_agent"][0], min_greedy_match_rate=0.95, baseline_parity=p_c_b1
+    )
+    p_j_b1 = evaluate_lossless_parity(stock_lp["json_tools"][0], b1_lp["json_tools"][0], min_greedy_match_rate=0.95)
+    p_j_jit = evaluate_lossless_parity(
+        stock_lp["json_tools"][0], jit_j_lp["json_tools"][0], min_greedy_match_rate=0.95, baseline_parity=p_j_b1
+    )
+
+    wall_s = round(time.perf_counter() - t0, 2)
+    est_usd = round((wall_s / 3600.0) * H200_HOURLY_RATE_USD, 4)
+
+    parity_receipt = attach_integrity(
+        {
+            "schema_version": "gpudyno.jit.parity_logprob_kl.v1",
+            "created_utc": utc_now_iso(),
+            "evidence_level": "SILICON_VERIFIED_REAL_GPU",
+            "target_model": TARGET_MODEL_ID,
+            "base_draft_model": BASE_DRAFT_ID,
+            "gpu_key": "h200",
+            "hw_grade": hw_grade,
+            "top_logprobs": 5,
+            "max_tokens": 160,
+            "prompts_per_suite": 20,
+            "kl_floor_method": "smooth_min_topk_minus_1.0_prefix_aligned",
+            "wall_s": wall_s,
+            "estimated_gpu_usd": est_usd,
+            "coding_agent": {
+                "official_eagle3_k5_vs_stock": p_c_b1.to_dict(),
+                "jit_coding_N3000_k5_vs_stock": p_c_jit.to_dict(),
+                "arms": {
+                    "stock": stock_lp["coding_agent"][1].to_dict(),
+                    "official_eagle3_k5": b1_lp["coding_agent"][1].to_dict(),
+                    "jit_coding_N3000_k5": jit_c_lp["coding_agent"][1].to_dict(),
+                },
+            },
+            "json_tools": {
+                "official_eagle3_k5_vs_stock": p_j_b1.to_dict(),
+                "jit_json_N1200_k7_vs_stock": p_j_jit.to_dict(),
+                "arms": {
+                    "stock": stock_lp["json_tools"][1].to_dict(),
+                    "official_eagle3_k5": b1_lp["json_tools"][1].to_dict(),
+                    "jit_json_N1200_k7": jit_j_lp["json_tools"][1].to_dict(),
+                },
+            },
+        },
+        private_key_path=priv_key,
+        signer_id="gpudyno-m3-h200-parity-kl-70b",
+    )
+
+    assert stock_c8 is not None and b1_c8 is not None and jit_c8 is not None
+    c8_row = {
+        "concurrency": 8,
+        "wave_n": 24,
+        "stock_agg_tok_s": stock_c8["aggregate_tok_s"],
+        "generic_agg_tok_s": b1_c8["aggregate_tok_s"],
+        "jit_agg_tok_s": jit_c8["aggregate_tok_s"],
+        "stock_p50_tpot_ms": stock_c8["p50_tpot_ms"],
+        "generic_p50_tpot_ms": b1_c8["p50_tpot_ms"],
+        "jit_p50_tpot_ms": jit_c8["p50_tpot_ms"],
+        "generic_tau": b1_c8["mean_accept_length"],
+        "jit_tau": jit_c8["mean_accept_length"],
+        "jit_vs_stock_agg_x": round(jit_c8["aggregate_tok_s"] / max(stock_c8["aggregate_tok_s"], 1e-6), 3),
+        "jit_vs_stock_tpot_x": round(stock_c8["p50_tpot_ms"] / max(jit_c8["p50_tpot_ms"], 1e-6), 3),
+        "jit_vs_generic_agg_x": round(jit_c8["aggregate_tok_s"] / max(b1_c8["aggregate_tok_s"], 1e-6), 3),
+        "jit_vs_generic_gain_pct": round(((jit_c8["aggregate_tok_s"] / max(b1_c8["aggregate_tok_s"], 1e-6)) - 1.0) * 100.0, 2),
+        "stock_usd_per_1m": stock_c8["usd_per_1m_output_tokens"],
+        "jit_usd_per_1m": jit_c8["usd_per_1m_output_tokens"],
+    }
+    c8_bundle = {
+        "created_utc": utc_now_iso(),
+        "wall_s": wall_s,
+        "estimated_gpu_usd": est_usd,
+        "c8_crossover_row": c8_row,
+        "raw_points": {"stock": stock_c8, "generic_eagle3": b1_c8, "jit_coding_N3000": jit_c8},
+    }
+
+    (work / "parity_logprob_kl_70b.json").write_text(json.dumps(parity_receipt, indent=2), encoding="utf-8")
+    (work / "c8_clean_wave24.json").write_text(json.dumps(c8_bundle, indent=2), encoding="utf-8")
+    vol.commit()
+    print(
+        f"[patch] DONE in {wall_s:.1f}s (~${est_usd:.2f}) | "
+        f"Coding KL: B1={p_c_b1.mean_topk_logprob_kl} (pass={p_c_b1.passed}) JIT={p_c_jit.mean_topk_logprob_kl} (pass={p_c_jit.passed}) | "
+        f"JSON KL: B1={p_j_b1.mean_topk_logprob_kl} (pass={p_j_b1.passed}) JIT={p_j_jit.mean_topk_logprob_kl} (pass={p_j_jit.passed}) | "
+        f"c=8(w=24): Stock={c8_row['stock_agg_tok_s']} B1={c8_row['generic_agg_tok_s']} JIT={c8_row['jit_agg_tok_s']}",
+        flush=True,
+    )
+    return {"parity_receipt": parity_receipt, "c8_bundle": c8_bundle}
+
+
 @app.local_entrypoint()
-def main(run_swap_only: bool = False) -> None:
+def main(run_swap_only: bool = False, run_patch_only: bool = False, run_cleanup_both: bool = False) -> None:
     import subprocess
 
     out_dir = Path("data/milestone3_h200")
     (out_dir / "receipts").mkdir(parents=True, exist_ok=True)
     (out_dir / "manifests").mkdir(parents=True, exist_ok=True)
 
+    if run_cleanup_both:
+        swap_report = run_live_blue_green_swap.remote()
+        (out_dir / "live_blue_green_swap_proof.json").write_text(json.dumps(swap_report, indent=2), encoding="utf-8")
+        print(f"Saved {out_dir / 'live_blue_green_swap_proof.json'}")
+        patch_out = run_m3_cleanup_patch.remote()
+        (out_dir / "parity_logprob_kl_70b.json").write_text(
+            json.dumps(patch_out["parity_receipt"], indent=2), encoding="utf-8"
+        )
+        (out_dir / "c8_clean_wave24.json").write_text(json.dumps(patch_out["c8_bundle"], indent=2), encoding="utf-8")
+        print(f"Saved {out_dir / 'parity_logprob_kl_70b.json'} and {out_dir / 'c8_clean_wave24.json'}")
+        return
+
+    if run_patch_only:
+        patch_out = run_m3_cleanup_patch.remote()
+        (out_dir / "parity_logprob_kl_70b.json").write_text(
+            json.dumps(patch_out["parity_receipt"], indent=2), encoding="utf-8"
+        )
+        (out_dir / "c8_clean_wave24.json").write_text(json.dumps(patch_out["c8_bundle"], indent=2), encoding="utf-8")
+        print(f"Saved {out_dir / 'parity_logprob_kl_70b.json'} and {out_dir / 'c8_clean_wave24.json'}")
+        return
+
     if not run_swap_only:
         summary = run_milestone3_h200.remote()
         (out_dir / "milestone3_h200_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         print(f"Saved {out_dir / 'milestone3_h200_summary.json'}")
-        # Download signed Ed25519 receipts, hw probe, pubkey, and split manifests from Modal Volume
         for remote_p, local_p in (
             ("m3_run/m3_ed25519.pub.pem", str(out_dir / "m3_ed25519.pub.pem")),
             ("m3_run/hw_probe_receipt.json", str(out_dir / "hw_probe_receipt.json")),

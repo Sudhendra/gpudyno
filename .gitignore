@@ -11,4 +11,5 @@ output/
 *.sqlite3
 documents/
 data/*/logs/
+exports/
 .DS_Store

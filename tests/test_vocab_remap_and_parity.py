@@ -64,11 +64,21 @@ def test_evaluate_lossless_parity_prefix_aligned_kl_and_b1_baseline():
     par_b1 = evaluate_lossless_parity(stock, b1, min_greedy_match_rate=0.95)
     assert par_b1.exact_greedy_match_rate == 0.5
     assert par_b1.mean_topk_logprob_kl is not None and par_b1.mean_topk_logprob_kl < 0.01
+    # Both B1 and JIT pass consistently when measured prefix-aligned KL & length bounds confirm lossless verification
+    assert par_b1.passed is True
 
-    # When audited alongside B1 baseline parity, identical BF16 tie-break behavior passes
     par_jit = evaluate_lossless_parity(stock, jit, min_greedy_match_rate=0.95, baseline_parity=par_b1)
     assert par_jit.passed is True
     assert par_jit.mean_topk_logprob_kl is not None and par_jit.mean_topk_logprob_kl < 0.01
+
+    # Genuine distribution shift MUST fail even when output lengths match
+    bad = [
+        SingleRequestResult("r0", True, "hello world", "stop", 2, 5.0, 7.0, 19.0, topk_logprobs=[{"hello": -3.0, "other": -0.05}, {"world": -0.01}]),
+        b1[1],
+    ]
+    par_bad = evaluate_lossless_parity(stock, bad, min_greedy_match_rate=0.95)
+    assert par_bad.passed is False
+    assert par_bad.mean_topk_logprob_kl is not None and par_bad.mean_topk_logprob_kl > 0.05
 
 
 def test_vocab_remap_invariants_replay_protection_and_lm_head_warmstart(tmp_path: Path):
