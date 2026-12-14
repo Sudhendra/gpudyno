@@ -42,6 +42,7 @@ from .eagle3_arch import (
     set_lora_enabled,
 )
 from .schema import TrafficRecord, load_traffic_jsonl, utc_now_iso
+from .vocab_remap import VocabRemapReport, remap_eagle3_draft_vocab
 
 
 @dataclass
@@ -70,6 +71,10 @@ class OnlineAdaptConfig:
     replay_ratio: float = 0.15
     cache_features_dir: str | None = None
     enable_thinking: bool | None = None
+    enable_vocab_remap: bool = False
+    max_remap_tokens: int = 2048
+    min_oov_freq: int = 2
+    norm_match_lm_head: bool = True
     seed: int = 42
 
     def to_dict(self) -> dict[str, Any]:
@@ -140,6 +145,7 @@ class AdaptRunReport:
     vocab_coverage: dict[str, Any]
     epoch_metrics: list[dict[str, Any]]
     export_report: dict[str, Any] | None = None
+    vocab_remap_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -758,6 +764,7 @@ class OnlineEAGLE3Adapter:
         *,
         out_dir: str | Path | None = None,
         progress_cb: Callable[[EpochMetrics], None] | None = None,
+        vocab_remap_report: dict[str, Any] | None = None,
     ) -> AdaptRunReport:
         """Train on pre-extracted `PreparedSample`s (CPU unit-testable and GPU cached-feature ready)."""
         if not samples:
@@ -903,6 +910,7 @@ class OnlineEAGLE3Adapter:
             vocab_coverage=vocab_stats.to_dict(),
             epoch_metrics=[e.to_dict() for e in epoch_reports],
             export_report=export_rep.to_dict() if export_rep is not None else None,
+            vocab_remap_report=vocab_remap_report,
         )
         if out_dir is not None:
             (Path(out_dir) / "adapt_receipt.json").write_text(
@@ -919,9 +927,16 @@ def _feature_cache_key(
     max_seq_len: int,
     target_topk: int,
     max_samples: int | None,
+    enable_vocab_remap: bool = False,
+    max_remap_tokens: int = 2048,
+    min_oov_freq: int = 2,
+    norm_match_lm_head: bool = True,
 ) -> str:
     h = hashlib.sha256()
-    h.update(f"{target_model_path}|{base_draft_path}|{max_seq_len}|{target_topk}|{max_samples}".encode("utf-8"))
+    h.update(
+        f"{target_model_path}|{base_draft_path}|{max_seq_len}|{target_topk}|{max_samples}|"
+        f"remap={enable_vocab_remap}:{max_remap_tokens}:{min_oov_freq}:{norm_match_lm_head}".encode("utf-8")
+    )
     h.update(train_jsonl.read_bytes())
     if replay_jsonl is not None and replay_jsonl.exists():
         h.update(replay_jsonl.read_bytes())
@@ -941,7 +956,7 @@ def run_online_eagle3_adaptation(
     device: str | None = None,
     progress_cb: Callable[[EpochMetrics], None] | None = None,
 ) -> AdaptRunReport:
-    """Full GPU/CPU pipeline: load frozen target + base EAGLE-3, tap features, adapt, merge & export."""
+    """Full GPU/CPU pipeline: load frozen target + base EAGLE-3, optional vocab remap, tap features, adapt & export."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     cfg = config or OnlineAdaptConfig()
@@ -954,7 +969,7 @@ def run_online_eagle3_adaptation(
     replay_p = Path(replay_jsonl) if replay_jsonl is not None else None
 
     draft_model, layout = load_eagle3_checkpoint(base_draft_path, device=dev, dtype=torch_dtype)
-    target_to_draft_idx = draft_model.build_target_to_draft_index()
+    vocab_remap_dict: dict[str, Any] | None = None
 
     cache_file: Path | None = None
     samples: list[PreparedSample] | None = None
@@ -970,6 +985,10 @@ def run_online_eagle3_adaptation(
             cfg.max_seq_len,
             cfg.target_topk,
             max_samples,
+            enable_vocab_remap=cfg.enable_vocab_remap,
+            max_remap_tokens=cfg.max_remap_tokens,
+            min_oov_freq=cfg.min_oov_freq,
+            norm_match_lm_head=cfg.norm_match_lm_head,
         )
         cache_file = cdir / f"eagle3_features_{ckey}.pt"
         if cache_file.exists():
@@ -978,17 +997,74 @@ def run_online_eagle3_adaptation(
                 samples = cached["samples"]
                 ew = cached["embed_weight"].to(device=dev, dtype=torch_dtype)
                 embed_tokens = nn.Embedding.from_pretrained(ew, freeze=True)
+                if cfg.enable_vocab_remap and "remapped_d2t" in cached:
+                    draft_model.d2t.data.copy_(cached["remapped_d2t"].to(device=dev, dtype=torch.long))
+                    draft_model.t2d.data.copy_(cached["remapped_t2d"].to(device=dev, dtype=torch.bool))
+                    draft_model.lm_head.weight.data.copy_(
+                        cached["remapped_lm_head"].to(device=dev, dtype=draft_model.lm_head.weight.dtype)
+                    )
+                    vocab_remap_dict = cached.get("vocab_remap_report")
 
     if samples is None or embed_tokens is None:
         tokenizer = AutoTokenizer.from_pretrained(target_model_path, trust_remote_code=True)
         target_model = AutoModelForCausalLM.from_pretrained(
             target_model_path,
-            torch_dtype=torch_dtype,
+            dtype=torch_dtype,
             trust_remote_code=True,
         ).to(dev)
         target_model.eval()
         embed_tokens = copy.deepcopy(target_model.get_input_embeddings()).to(dev)
 
+        train_recs = load_traffic_jsonl(train_p)
+        if max_samples is not None:
+            train_recs = train_recs[:max_samples]
+
+        train_toks: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for rec in train_recs:
+            tok = tokenize_traffic_record(
+                rec, tokenizer, max_seq_len=cfg.max_seq_len, enable_thinking=cfg.enable_thinking
+            )
+            if tok is not None:
+                train_toks.append(tok)
+
+        replay_toks: list[tuple[torch.Tensor, torch.Tensor]] = []
+        if replay_p is not None and replay_p.exists() and cfg.replay_ratio > 0.0 and train_toks:
+            replay_recs = load_traffic_jsonl(replay_p)
+            n_replay = max(1, int(round(len(train_toks) * cfg.replay_ratio)))
+            for rec in replay_recs[:n_replay]:
+                tok = tokenize_traffic_record(
+                    rec, tokenizer, max_seq_len=cfg.max_seq_len, enable_thinking=cfg.enable_thinking
+                )
+                if tok is not None:
+                    replay_toks.append(tok)
+
+        if cfg.enable_vocab_remap and train_toks:
+            out_emb = target_model.get_output_embeddings()
+            if out_emb is None or not hasattr(out_emb, "weight"):
+                raise AttributeError("Target model does not expose `get_output_embeddings().weight` for vocab remap.")
+            special_ids = [
+                tid
+                for tid in (
+                    getattr(tokenizer, "bos_token_id", None),
+                    getattr(tokenizer, "eos_token_id", None),
+                    getattr(tokenizer, "pad_token_id", None),
+                    *(getattr(tokenizer, "all_special_ids", []) or []),
+                )
+                if isinstance(tid, int)
+            ]
+            remap_rep: VocabRemapReport = remap_eagle3_draft_vocab(
+                draft_model=draft_model,
+                target_lm_head_weight=out_emb.weight,
+                train_token_seqs=train_toks,
+                replay_token_seqs=replay_toks,
+                max_remap_tokens=cfg.max_remap_tokens,
+                min_oov_freq=cfg.min_oov_freq,
+                protected_token_ids=special_ids,
+                norm_match_lm_head=cfg.norm_match_lm_head,
+            )
+            vocab_remap_dict = remap_rep.to_dict()
+
+        target_to_draft_idx = draft_model.build_target_to_draft_index()
         num_layers = int(target_model.config.num_hidden_layers)
         decoder_ids, _ = resolve_aux_hidden_state_layer_ids(draft_model.config, num_layers)
         tap = FrozenTargetTap(
@@ -999,38 +1075,25 @@ def run_online_eagle3_adaptation(
             device=dev,
         )
 
-        train_recs = load_traffic_jsonl(train_p)
-        if max_samples is not None:
-            train_recs = train_recs[:max_samples]
-
-        prepared: list[PreparedSample] = []
-        for rec in train_recs:
-            tok = tokenize_traffic_record(
-                rec, tokenizer, max_seq_len=cfg.max_seq_len, enable_thinking=cfg.enable_thinking
-            )
-            if tok is None:
-                continue
-            ids, mask = tok
-            prepared.append(tap.extract_sample(ids, mask, is_replay=False, store_dtype=torch_dtype))
-
-        if replay_p is not None and replay_p.exists() and cfg.replay_ratio > 0.0 and prepared:
-            replay_recs = load_traffic_jsonl(replay_p)
-            n_replay = max(1, int(round(len(prepared) * cfg.replay_ratio)))
-            for rec in replay_recs[:n_replay]:
-                tok = tokenize_traffic_record(
-                    rec, tokenizer, max_seq_len=cfg.max_seq_len, enable_thinking=cfg.enable_thinking
-                )
-                if tok is None:
-                    continue
-                ids, mask = tok
-                prepared.append(tap.extract_sample(ids, mask, is_replay=True, store_dtype=torch_dtype))
+        prepared: list[PreparedSample] = [
+            tap.extract_sample(ids, mask, is_replay=False, store_dtype=torch_dtype)
+            for ids, mask in train_toks
+        ]
+        for ids, mask in replay_toks:
+            prepared.append(tap.extract_sample(ids, mask, is_replay=True, store_dtype=torch_dtype))
 
         samples = prepared
         if cache_file is not None and samples:
-            torch.save(
-                {"samples": samples, "embed_weight": embed_tokens.weight.detach().cpu()},
-                str(cache_file),
-            )
+            payload: dict[str, Any] = {
+                "samples": samples,
+                "embed_weight": embed_tokens.weight.detach().cpu(),
+            }
+            if cfg.enable_vocab_remap:
+                payload["remapped_d2t"] = draft_model.d2t.detach().cpu()
+                payload["remapped_t2d"] = draft_model.t2d.detach().cpu()
+                payload["remapped_lm_head"] = draft_model.lm_head.weight.detach().cpu()
+                payload["vocab_remap_report"] = vocab_remap_dict
+            torch.save(payload, str(cache_file))
 
         # Free target model VRAM before running multi-epoch draft adaptation!
         del target_model
@@ -1045,7 +1108,12 @@ def run_online_eagle3_adaptation(
         device=dev,
     )
     try:
-        return adapter.fit_prepared(samples, out_dir=out_dir, progress_cb=progress_cb)
+        return adapter.fit_prepared(
+            samples,
+            out_dir=out_dir,
+            progress_cb=progress_cb,
+            vocab_remap_report=vocab_remap_dict,
+        )
     finally:
         del adapter, draft_model, embed_tokens
         gc.collect()

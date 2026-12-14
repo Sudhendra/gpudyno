@@ -1398,6 +1398,9 @@ def cmd_jit_adapt(
     max_samples: Optional[int] = typer.Option(None, "--max-samples", help="Optional cap on training samples for fast smoke tests"),
     cache_features: Optional[Path] = typer.Option(None, "--cache-features", help="Directory to cache extracted target hidden states for fast sweeps"),
     disable_thinking: bool = typer.Option(False, "--disable-thinking", help="Pass enable_thinking=False to apply_chat_template (e.g. Qwen3 non-thinking traffic)"),
+    vocab_remap: bool = typer.Option(False, "--vocab-remap", help="JIT Draft-Vocab Remapping: replace cold unused d2t/t2d slots with hot domain OOV tokens"),
+    max_remap_tokens: int = typer.Option(2048, "--max-remap-tokens", help="Max cold draft-vocab slots to remap when --vocab-remap is enabled"),
+    min_oov_freq: int = typer.Option(2, "--min-oov-freq", help="Minimum train frequency for an OOV token to be promoted"),
     dtype: str = typer.Option("bfloat16", "--dtype"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -1408,7 +1411,7 @@ def cmd_jit_adapt(
         adapt_mode=mode,
         lora_rank=lora_rank,
         lora_alpha=lora_alpha,
-        lora_include_lm_head=lora_lm_head,
+        lora_include_lm_head=lora_lm_head or vocab_remap,
         ttt_steps=ttt_steps,
         depth_decay=depth_decay,
         kl_anchor_weight=kl_anchor,
@@ -1419,6 +1422,9 @@ def cmd_jit_adapt(
         max_seq_len=max_seq_len,
         cache_features_dir=str(cache_features) if cache_features is not None else None,
         enable_thinking=False if disable_thinking else None,
+        enable_vocab_remap=vocab_remap,
+        max_remap_tokens=max_remap_tokens,
+        min_oov_freq=min_oov_freq,
     )
     rep = run_online_eagle3_adaptation(
         target_model_path=target_model,

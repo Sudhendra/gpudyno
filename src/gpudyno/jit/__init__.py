@@ -104,6 +104,10 @@ try:
         compute_vocab_coverage,
         run_online_eagle3_adaptation,
     )
+    from .vocab_remap import (
+        VocabRemapReport,
+        remap_eagle3_draft_vocab,
+    )
 
     __all__.extend(
         [
@@ -120,6 +124,7 @@ try:
             "OnlineEAGLE3Adapter",
             "PreparedSample",
             "VocabCoverageStats",
+            "VocabRemapReport",
             "compute_ttt_batch_loss",
             "compute_vocab_coverage",
             "create_synthetic_eagle3_checkpoint",
@@ -127,6 +132,7 @@ try:
             "inject_eagle3_lora",
             "load_eagle3_checkpoint",
             "merge_eagle3_lora",
+            "remap_eagle3_draft_vocab",
             "resolve_aux_hidden_state_layer_ids",
             "run_online_eagle3_adaptation",
         ]
