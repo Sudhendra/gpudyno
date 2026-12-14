@@ -191,6 +191,7 @@ def _call_openai_endpoint(
     max_tokens_override: int | None = None,
     request_logprobs: bool = False,
     timeout_s: float = 180.0,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> SingleRequestResult:
     """Execute one deterministic (`temperature=0, seed=42`) streaming completion against an endpoint."""
     parsed = urllib.parse.urlparse(base_url.rstrip("/"))
@@ -209,6 +210,8 @@ def _call_openai_endpoint(
         "stream_options": {"include_usage": True},
         "max_tokens": max_tokens_override or record.max_tokens or max(64, record.completion_tokens or 256),
     }
+    if chat_template_kwargs:
+        payload["chat_template_kwargs"] = chat_template_kwargs
     if request_logprobs:
         payload["logprobs"] = True
         payload["top_logprobs"] = 5
@@ -558,6 +561,7 @@ def verify_jit_endpoints(
     compiled_hw_receipt: Path | None = None,
     sign_key_path: Path | None = None,
     signer_id: str | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run interleaved lossless verification across Stock, optional Generic EAGLE-3, and JIT Compiled."""
     h_path = Path(holdout_jsonl)
@@ -607,21 +611,39 @@ def verify_jit_endpoints(
     # Interleaved paired execution (A-B-A-B / A-G-C-C-G-A) to neutralize temporal/thermal drift
     for idx, rec in enumerate(records):
         if idx % 2 == 0:
-            s_r = _call_openai_endpoint(stock_url, rec, model_override, max_tokens_override, request_logprobs)
+            s_r = _call_openai_endpoint(
+                stock_url, rec, model_override, max_tokens_override, request_logprobs,
+                chat_template_kwargs=chat_template_kwargs,
+            )
             g_r = (
-                _call_openai_endpoint(generic_url, rec, model_override, max_tokens_override, request_logprobs)
+                _call_openai_endpoint(
+                    generic_url, rec, model_override, max_tokens_override, request_logprobs,
+                    chat_template_kwargs=chat_template_kwargs,
+                )
                 if generic_url
                 else None
             )
-            c_r = _call_openai_endpoint(compiled_url, rec, model_override, max_tokens_override, request_logprobs)
+            c_r = _call_openai_endpoint(
+                compiled_url, rec, model_override, max_tokens_override, request_logprobs,
+                chat_template_kwargs=chat_template_kwargs,
+            )
         else:
-            c_r = _call_openai_endpoint(compiled_url, rec, model_override, max_tokens_override, request_logprobs)
+            c_r = _call_openai_endpoint(
+                compiled_url, rec, model_override, max_tokens_override, request_logprobs,
+                chat_template_kwargs=chat_template_kwargs,
+            )
             g_r = (
-                _call_openai_endpoint(generic_url, rec, model_override, max_tokens_override, request_logprobs)
+                _call_openai_endpoint(
+                    generic_url, rec, model_override, max_tokens_override, request_logprobs,
+                    chat_template_kwargs=chat_template_kwargs,
+                )
                 if generic_url
                 else None
             )
-            s_r = _call_openai_endpoint(stock_url, rec, model_override, max_tokens_override, request_logprobs)
+            s_r = _call_openai_endpoint(
+                stock_url, rec, model_override, max_tokens_override, request_logprobs,
+                chat_template_kwargs=chat_template_kwargs,
+            )
 
         stock_res.append(s_r)
         comp_res.append(c_r)

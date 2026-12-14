@@ -68,6 +68,7 @@ class OnlineAdaptConfig:
     target_topk: int = 64
     replay_ratio: float = 0.15
     cache_features_dir: str | None = None
+    enable_thinking: bool | None = None
     seed: int = 42
 
     def to_dict(self) -> dict[str, Any]:
@@ -615,34 +616,49 @@ def tokenize_traffic_record(
     rec: TrafficRecord,
     tokenizer: Any,
     max_seq_len: int = 2048,
+    enable_thinking: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Format a `TrafficRecord` with the exact target chat template and build an assistant-only loss mask."""
     prompt_msgs = [{"role": str(m.get("role", "user")), "content": str(m.get("content", ""))} for m in rec.messages]
     full_msgs = prompt_msgs + [{"role": "assistant", "content": rec.completion_text}]
 
     if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        ct_kwargs: dict[str, Any] = {}
+        if enable_thinking is not None:
+            ct_kwargs["enable_thinking"] = enable_thinking
         prompt_ids = tokenizer.apply_chat_template(
             prompt_msgs,
             tokenize=True,
             add_generation_prompt=True,
+            **ct_kwargs,
         )
         full_ids = tokenizer.apply_chat_template(
             full_msgs,
             tokenize=True,
             add_generation_prompt=False,
+            **ct_kwargs,
         )
         # Handle transformers >=4.49 returning BatchEncoding dicts when return_dict=True
         if isinstance(prompt_ids, dict):
             prompt_ids = prompt_ids["input_ids"]
         if isinstance(full_ids, dict):
             full_ids = full_ids["input_ids"]
+        prompt_ids = list(prompt_ids)
+        full_ids = list(full_ids)
+        # Guard against template prefix mismatch (e.g. Qwen3 <think> auto-insertion)
+        if full_ids[: len(prompt_ids)] != prompt_ids:
+            comp_ids = list(tokenizer.encode(rec.completion_text, add_special_tokens=False))
+            eos_id = getattr(tokenizer, "eos_token_id", None)
+            if isinstance(eos_id, int):
+                comp_ids.append(eos_id)
+            full_ids = prompt_ids + comp_ids
     else:
         prompt_text = "\n".join(f"{m['role']}: {m['content']}" for m in prompt_msgs) + "\nassistant: "
         full_text = prompt_text + rec.completion_text
-        prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=True)
-        full_ids = tokenizer.encode(full_text, add_special_tokens=True)
+        prompt_ids = list(tokenizer.encode(prompt_text, add_special_tokens=True))
+        full_ids = list(tokenizer.encode(full_text, add_special_tokens=True))
 
-    full_ids = list(full_ids)[:max_seq_len]
+    full_ids = full_ids[:max_seq_len]
     prompt_len = len(prompt_ids)
     seq_len = len(full_ids)
     if seq_len < 4 or prompt_len >= seq_len - 2:
@@ -967,7 +983,9 @@ def run_online_eagle3_adaptation(
 
         prepared: list[PreparedSample] = []
         for rec in train_recs:
-            tok = tokenize_traffic_record(rec, tokenizer, max_seq_len=cfg.max_seq_len)
+            tok = tokenize_traffic_record(
+                rec, tokenizer, max_seq_len=cfg.max_seq_len, enable_thinking=cfg.enable_thinking
+            )
             if tok is None:
                 continue
             ids, mask = tok
@@ -977,7 +995,9 @@ def run_online_eagle3_adaptation(
             replay_recs = load_traffic_jsonl(replay_p)
             n_replay = max(1, int(round(len(prepared) * cfg.replay_ratio)))
             for rec in replay_recs[:n_replay]:
-                tok = tokenize_traffic_record(rec, tokenizer, max_seq_len=cfg.max_seq_len)
+                tok = tokenize_traffic_record(
+                    rec, tokenizer, max_seq_len=cfg.max_seq_len, enable_thinking=cfg.enable_thinking
+                )
                 if tok is None:
                     continue
                 ids, mask = tok

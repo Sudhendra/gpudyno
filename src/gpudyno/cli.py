@@ -1397,6 +1397,7 @@ def cmd_jit_adapt(
     max_seq_len: int = typer.Option(2048, "--max-seq-len"),
     max_samples: Optional[int] = typer.Option(None, "--max-samples", help="Optional cap on training samples for fast smoke tests"),
     cache_features: Optional[Path] = typer.Option(None, "--cache-features", help="Directory to cache extracted target hidden states for fast sweeps"),
+    disable_thinking: bool = typer.Option(False, "--disable-thinking", help="Pass enable_thinking=False to apply_chat_template (e.g. Qwen3 non-thinking traffic)"),
     dtype: str = typer.Option("bfloat16", "--dtype"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -1417,6 +1418,7 @@ def cmd_jit_adapt(
         grad_accum_steps=grad_accum,
         max_seq_len=max_seq_len,
         cache_features_dir=str(cache_features) if cache_features is not None else None,
+        enable_thinking=False if disable_thinking else None,
     )
     rep = run_online_eagle3_adaptation(
         target_model_path=target_model,
@@ -1462,6 +1464,7 @@ def cmd_jit_verify(
     max_requests: int = typer.Option(50, "--max-requests", help="Max holdout prompts to evaluate"),
     max_tokens: Optional[int] = typer.Option(None, "--max-tokens", help="Override max_tokens per prompt"),
     logprobs: bool = typer.Option(False, "--logprobs", help="Request top-5 logprobs for symmetric KL parity audit"),
+    disable_thinking: bool = typer.Option(False, "--disable-thinking", help="Send chat_template_kwargs={enable_thinking: false} for Qwen3"),
     min_gain_floor: float = typer.Option(0.03, "--min-gain-floor", help="Minimum lower-95%-CI gain to clear noise floor"),
     max_p95_ttft_ms: Optional[float] = typer.Option(None, "--max-p95-ttft-ms", help="Hard p95 TTFT SLA gate (ms)"),
     max_p95_tpot_ms: Optional[float] = typer.Option(None, "--max-p95-tpot-ms", help="Hard p95 TPOT SLA gate (ms)"),
@@ -1491,6 +1494,7 @@ def cmd_jit_verify(
         stock_hw_receipt=stock_hw,
         compiled_hw_receipt=compiled_hw,
         sign_key_path=sign_key,
+        chat_template_kwargs={"enable_thinking": False} if disable_thinking else None,
     )
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)

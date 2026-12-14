@@ -263,17 +263,17 @@ def compile_traffic_draft(
     if eng == "sglang":
         num_draft_tokens = num_speculative_tokens + 1
         serve_stock_cmd = (
-            f"python3 -m sglang.launch_server --model-path {q_target} --port 30000 --host 0.0.0.0"
+            f"python3 -m sglang.launch_server --model-path {q_target} --enable-metrics --port 30000 --host 0.0.0.0"
         )
         serve_generic_cmd = (
-            f"python3 -m sglang.launch_server --model-path {q_target} "
+            f"python3 -m sglang.launch_server --model-path {q_target} --enable-metrics "
             f"--speculative-algorithm EAGLE3 --speculative-draft-model-path {q_generic} "
             f"--speculative-num-steps {num_speculative_tokens} "
             f"--speculative-eagle-topk 1 --speculative-num-draft-tokens {num_draft_tokens} "
             f"--port 30001 --host 0.0.0.0"
         )
         serve_compiled_cmd = (
-            f"python3 -m sglang.launch_server --model-path {q_target} "
+            f"python3 -m sglang.launch_server --model-path {q_target} --enable-metrics "
             f"--speculative-algorithm EAGLE3 --speculative-draft-model-path {q_draft_dir} "
             f"--speculative-num-steps {num_speculative_tokens} "
             f"--speculative-eagle-topk 1 --speculative-num-draft-tokens {num_draft_tokens} "
