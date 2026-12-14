@@ -71,7 +71,7 @@ class OnlineAdaptConfig:
     replay_ratio: float = 0.15
     cache_features_dir: str | None = None
     enable_thinking: bool | None = None
-    enable_vocab_remap: bool = False
+    enable_vocab_remap: bool = True
     max_remap_tokens: int = 2048
     min_oov_freq: int = 2
     norm_match_lm_head: bool = True
@@ -919,6 +919,217 @@ class OnlineEAGLE3Adapter:
         return report
 
 
+class FP8ChannelLinear(nn.Module):
+    """Memory-efficient on-the-fly FP8 linear layer keeping weights in `float8_e4m3fn` (~1 byte/param).
+
+    Supports per-channel (`[out, 1]` or `[out]`), per-tensor scalar (`[1]`), and 2D blockwise
+    (`[out // b_out, in // b_in]`) FP8 scale factors (`weight_scale` / `weight_scale_inv`), plus
+    optional bias (for Qwen2/Qwen2.5 attention projections). Avoids decompressing 70B FP8 models
+    into 141 GB BF16 on GPU.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        has_bias: bool = False,
+        compute_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.register_buffer("weight", torch.empty((out_features, in_features), dtype=torch.float8_e4m3fn))
+        self.register_buffer("weight_scale", torch.empty((out_features, 1), dtype=compute_dtype))
+        if has_bias:
+            self.register_buffer("bias", torch.empty((out_features,), dtype=compute_dtype))
+        else:
+            self.bias = None
+
+    def _expand_scale(self, dtype: torch.dtype) -> torch.Tensor:
+        scale = self.weight_scale.to(dtype)
+        if scale.ndim == 0 or scale.numel() == 1:
+            return scale
+        if scale.ndim == 1 and scale.shape[0] == self.out_features:
+            return scale.unsqueeze(-1)
+        if scale.ndim == 2:
+            s_out, s_in = scale.shape
+            if s_out == self.out_features and s_in == 1:
+                return scale
+            if s_out > 0 and s_in > 0 and (self.out_features % s_out == 0) and (self.in_features % s_in == 0):
+                rep_out = self.out_features // s_out
+                rep_in = self.in_features // s_in
+                return scale.repeat_interleave(rep_out, dim=0).repeat_interleave(rep_in, dim=1)
+        return scale
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight.to(x.dtype) * self._expand_scale(x.dtype)
+        b = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, w, b)
+
+
+def _list_safetensors_shards(model_dir: Path) -> list[Path]:
+    index_p = model_dir / "model.safetensors.index.json"
+    if index_p.exists():
+        wm = json.loads(index_p.read_text(encoding="utf-8")).get("weight_map") or {}
+        shards = sorted({model_dir / fname for fname in wm.values() if str(fname).endswith(".safetensors")})
+        if shards:
+            return shards
+    return sorted(model_dir.glob("*.safetensors"))
+
+
+def inspect_fp8_safetensors_layers(model_dir: str | Path) -> tuple[set[str], dict[str, str]]:
+    """Inspect safetensors headers (0 weight bytes loaded) for `float8_e4m3fn` linear layers & scale keys.
+
+    Returns:
+        `(fp8_module_names, scale_key_to_canonical)` where `fp8_module_names` are module paths
+        like `"model.layers.0.self_attn.q_proj"` whose `.weight` is `F8_E4M3` and has a companion
+        `.weight_scale` or `.weight_scale_inv` tensor.
+    """
+    from safetensors import safe_open
+
+    mdir = Path(model_dir)
+    if not mdir.is_dir():
+        return set(), {}
+
+    shards = _list_safetensors_shards(mdir)
+    if not shards:
+        return set(), {}
+
+    fp8_weight_modules: set[str] = set()
+    scale_keys: dict[str, str] = {}
+    for sp in shards:
+        if not sp.exists():
+            continue
+        with safe_open(str(sp), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.endswith(".weight"):
+                    sl = f.get_slice(k)
+                    if str(sl.get_dtype()).upper() in ("F8_E4M3", "FLOAT8_E4M3FN"):
+                        fp8_weight_modules.add(k[: -len(".weight")])
+                elif k.endswith(".weight_scale"):
+                    mod_name = k[: -len(".weight_scale")]
+                    scale_keys[k] = f"{mod_name}.weight_scale"
+                elif k.endswith(".weight_scale_inv"):
+                    mod_name = k[: -len(".weight_scale_inv")]
+                    scale_keys[k] = f"{mod_name}.weight_scale"
+
+    matched_modules = {
+        m for m in fp8_weight_modules if (f"{m}.weight_scale" in scale_keys or f"{m}.weight_scale_inv" in scale_keys)
+    }
+    return matched_modules, scale_keys
+
+
+def load_fp8_causal_lm_zero_oom(
+    model_path: str | Path,
+    *,
+    device: str | torch.device = "cuda",
+    compute_dtype: torch.dtype = torch.bfloat16,
+) -> nn.Module:
+    """Load any Llama/Qwen-style FP8 safetensors CausalLM without decompressing weights to BF16.
+
+    Replaces every `nn.Linear` whose checkpoint `.weight` is `float8_e4m3fn` with
+    `FP8ChannelLinear` (~1 byte/param + scale) and streams safetensors shards directly onto
+    `device` with `assign=True`. Keeps a 70B FP8 model at ~68-72 GB instead of 141 GB BF16.
+    """
+    from safetensors.torch import load_file
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    mdir = Path(model_path)
+    if not mdir.is_dir():
+        from huggingface_hub import snapshot_download
+
+        mdir = Path(snapshot_download(str(model_path)))
+
+    fp8_modules, scale_key_map = inspect_fp8_safetensors_layers(mdir)
+    if not fp8_modules:
+        raise ValueError(f"Checkpoint at {mdir} does not contain float8_e4m3fn linear weights + scales.")
+
+    dev = torch.device(device)
+    dev_str = str(dev)
+    t_cfg = AutoConfig.from_pretrained(str(mdir), trust_remote_code=True)
+    if hasattr(t_cfg, "quantization_config"):
+        delattr(t_cfg, "quantization_config")
+
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(t_cfg, dtype=compute_dtype, trust_remote_code=True)
+
+    # Replace only the exact Linear modules whose checkpoint tensors are FP8 (works for Llama, Qwen, Mistral, etc.)
+    replaced = 0
+    for mod_name in sorted(fp8_modules):
+        parts = mod_name.split(".")
+        parent: nn.Module = model
+        found = True
+        for attr in parts[:-1]:
+            if not hasattr(parent, attr):
+                found = False
+                break
+            parent = getattr(parent, attr)
+        if not found or not hasattr(parent, parts[-1]):
+            continue
+        orig = getattr(parent, parts[-1])
+        if isinstance(orig, nn.Linear):
+            setattr(
+                parent,
+                parts[-1],
+                FP8ChannelLinear(
+                    orig.in_features,
+                    orig.out_features,
+                    has_bias=orig.bias is not None,
+                    compute_dtype=compute_dtype,
+                ),
+            )
+            replaced += 1
+
+    if replaced == 0:
+        raise ValueError(f"Found FP8 keys in {mdir}, but none matched nn.Linear modules on {type(model).__name__}.")
+
+    shards = _list_safetensors_shards(mdir)
+    for sp in shards:
+        sd = load_file(str(sp), device=dev_str)
+        clean_sd: dict[str, torch.Tensor] = {}
+        for k, v in sd.items():
+            if k in scale_key_map:
+                target_k = scale_key_map[k]
+                t = v.to(dtype=compute_dtype)
+                if t.ndim == 1:
+                    t = t.unsqueeze(-1)
+                clean_sd[target_k] = t
+            elif k.endswith(".weight") and v.dtype == torch.float8_e4m3fn:
+                clean_sd[k] = v
+            else:
+                clean_sd[k] = v.to(dtype=compute_dtype) if v.is_floating_point() else v
+        model.load_state_dict(clean_sd, strict=False, assign=True)
+        del sd, clean_sd
+
+    # Re-initialize non-persistent rotary embeddings (created on meta) cleanly across transformers 4.x & 5.x
+    inner = getattr(model, "model", model)
+    if hasattr(inner, "rotary_emb") and inner.rotary_emb is not None:
+        rot_cls = type(inner.rotary_emb)
+        try:
+            inner.rotary_emb = rot_cls(config=t_cfg).to(dev)
+        except TypeError:
+            inner.rotary_emb = rot_cls(config=t_cfg, device=dev)
+
+    # Handle tied lm_head/embed_tokens if checkpoint omitted lm_head.weight
+    if getattr(t_cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
+        out_emb = model.get_output_embeddings()
+        if out_emb is not None and hasattr(out_emb, "weight") and out_emb.weight.device.type == "meta":
+            model.tie_weights()
+
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    meta_left = [
+        n for n, t in list(model.named_parameters()) + list(model.named_buffers()) if t.device.type == "meta"
+    ]
+    if meta_left:
+        raise RuntimeError(f"Remaining meta tensors after zero-OOM FP8 load: {meta_left[:10]}")
+
+    return model
+
+
 def _feature_cache_key(
     target_model_path: str,
     base_draft_path: str,
@@ -927,7 +1138,7 @@ def _feature_cache_key(
     max_seq_len: int,
     target_topk: int,
     max_samples: int | None,
-    enable_vocab_remap: bool = False,
+    enable_vocab_remap: bool = True,
     max_remap_tokens: int = 2048,
     min_oov_freq: int = 2,
     norm_match_lm_head: bool = True,
@@ -1010,19 +1221,40 @@ def run_online_eagle3_adaptation(
 
         tokenizer = AutoTokenizer.from_pretrained(target_model_path, trust_remote_code=True)
         t_cfg = AutoConfig.from_pretrained(target_model_path, trust_remote_code=True)
-        if getattr(t_cfg, "quantization_config", None) is not None and dev.type == "cuda":
-            target_model = AutoModelForCausalLM.from_pretrained(
-                target_model_path,
-                dtype="auto",
-                device_map={"": dev},
-                trust_remote_code=True,
-            )
-        else:
-            target_model = AutoModelForCausalLM.from_pretrained(
-                target_model_path,
-                dtype=torch_dtype,
-                trust_remote_code=True,
-            ).to(dev)
+        target_model: nn.Module | None = None
+        if dev.type == "cuda":
+            # Auto-detect FP8 safetensors checkpoints (e.g. Llama-3.3-70B-Instruct-FP8) and load
+            # directly in native float8_e4m3fn (~1 byte/param) to prevent 141 GB BF16 decompression OOM.
+            local_target_dir = Path(target_model_path)
+            if not local_target_dir.is_dir() and getattr(t_cfg, "quantization_config", None) is not None:
+                try:
+                    from huggingface_hub import snapshot_download
+
+                    local_target_dir = Path(snapshot_download(str(target_model_path)))
+                except Exception:
+                    local_target_dir = Path(target_model_path)
+            fp8_mods, _ = inspect_fp8_safetensors_layers(local_target_dir)
+            if fp8_mods:
+                target_model = load_fp8_causal_lm_zero_oom(
+                    local_target_dir,
+                    device=dev,
+                    compute_dtype=torch_dtype,
+                )
+
+        if target_model is None:
+            if getattr(t_cfg, "quantization_config", None) is not None and dev.type == "cuda":
+                target_model = AutoModelForCausalLM.from_pretrained(
+                    target_model_path,
+                    dtype="auto",
+                    device_map={"": dev},
+                    trust_remote_code=True,
+                )
+            else:
+                target_model = AutoModelForCausalLM.from_pretrained(
+                    target_model_path,
+                    dtype=torch_dtype,
+                    trust_remote_code=True,
+                ).to(dev)
         target_model.eval()
         if draft_model.embed_tokens is not None:
             # Draft models with hidden_size != target_hidden_size (e.g. EAGLE3-LLaMA3.3-70B: 6144 vs 8192)

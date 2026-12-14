@@ -377,3 +377,161 @@ def test_periodic_spec_accept_length_fixes_last_window_gauge_bias() -> None:
     assert d_cum["mean_accept_length"] == 4.0
     assert d_cum["spec_metrics_source"] == "cumulative_counters"
 
+
+def test_zero_oom_fp8_causal_lm_loader_parity_and_footprint(tmp_path: Path) -> None:
+    """Verify generalized FP8 zero-OOM loader keeps float8_e4m3fn footprint and exact dequantized forward parity."""
+    from safetensors.torch import save_file
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from gpudyno.jit import FP8ChannelLinear, inspect_fp8_safetensors_layers, load_fp8_causal_lm_zero_oom
+
+    torch.manual_seed(13)
+    cfg = LlamaConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=256,
+    )
+    m_bf16 = LlamaForCausalLM(cfg).to(torch.bfloat16)
+    m_bf16.eval()
+    ckpt_dir = tmp_path / "mini_llama_fp8"
+    ckpt_dir.mkdir(parents=True)
+    cfg.save_pretrained(ckpt_dir)
+
+    # Quantize all 14 decoder linears to float8_e4m3fn + per-channel weight_scale, and build exact dequant ref
+    sd: dict[str, torch.Tensor] = {}
+    ref_sd: dict[str, torch.Tensor] = {}
+    for k, v in m_bf16.state_dict().items():
+        if "layers." in k and any(
+            proj in k for proj in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+        ):
+            w_f = v.to(torch.float32)
+            scale = (w_f.abs().amax(dim=-1, keepdim=True) / 240.0).clamp_min(1e-6)
+            w_fp8 = (w_f / scale).to(torch.float8_e4m3fn)
+            sd[k] = w_fp8
+            sd[k.replace(".weight", ".weight_scale")] = scale.to(torch.float32)
+            ref_sd[k] = w_fp8.to(torch.bfloat16) * scale.to(torch.bfloat16)
+        else:
+            sd[k] = v
+            ref_sd[k] = v
+    save_file(sd, str(ckpt_dir / "model.safetensors"))
+
+    fp8_mods, scale_map = inspect_fp8_safetensors_layers(ckpt_dir)
+    assert len(fp8_mods) == 14
+    assert len(scale_map) == 14
+
+    m_fp8 = load_fp8_causal_lm_zero_oom(ckpt_dir, device="cpu", compute_dtype=torch.bfloat16)
+    fp8_linears = [m for m in m_fp8.modules() if isinstance(m, FP8ChannelLinear)]
+    assert len(fp8_linears) == 14
+
+    # Verify native 1-byte FP8 weight storage footprint vs 2-byte BF16 linear weights
+    fp8_weight_bytes = sum(m.weight.numel() * m.weight.element_size() for m in fp8_linears)
+    bf16_equiv_bytes = sum(m.weight.numel() * 2 for m in fp8_linears)
+    assert fp8_weight_bytes == bf16_equiv_bytes // 2
+
+    # Exact bit-for-bit parity against BF16 model carrying the exact dequantized FP8 weights
+    from transformers import AutoModelForCausalLM
+
+    m_dequant_ref = AutoModelForCausalLM.from_config(cfg, dtype=torch.bfloat16)
+    m_dequant_ref.load_state_dict(ref_sd, strict=True)
+    m_dequant_ref.eval()
+
+    ids = torch.tensor([[1, 7, 19, 42, 99]], dtype=torch.long)
+    with torch.no_grad():
+        logits_fp8 = m_fp8(input_ids=ids, use_cache=False).logits.float()
+        logits_ref = m_dequant_ref(input_ids=ids, use_cache=False).logits.float()
+    max_diff = float((logits_fp8 - logits_ref).abs().max().item())
+    cos = float(nn.functional.cosine_similarity(logits_fp8.flatten(), logits_ref.flatten(), dim=0).item())
+    assert torch.isfinite(logits_fp8).all()
+    assert max_diff == 0.0, f"Expected bit-exact dequantized parity (0.0), got {max_diff}"
+    assert cos > 0.99999
+
+
+def test_vocab_remap_default_on_and_compile_replay_wiring(tmp_path: Path) -> None:
+    """Verify JIT Draft-Vocab Remapping defaults ON in OnlineAdaptConfig, compiler, and CLI."""
+    from gpudyno.jit import compile_traffic_draft, generate_synthetic_domain_trace
+
+    assert OnlineAdaptConfig().enable_vocab_remap is True
+
+    trace_p = generate_synthetic_domain_trace(tmp_path / "trace.jsonl", domain="coding_agent", count=40)
+    replay_p = generate_synthetic_domain_trace(tmp_path / "replay.jsonl", domain="json_tools", count=20)
+
+    res_default = compile_traffic_draft(
+        trace_p,
+        tmp_path / "build_default",
+        target_model="RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic",
+        gpu_key="h200",
+        dtype="fp8",
+        replay_jsonl=replay_p,
+    )
+    assert res_default.generic_eagle3_baseline == "yuhuili/EAGLE3-LLaMA3.3-Instruct-70B"
+    assert "--replay-jsonl" in res_default.commands["adapt"]
+    assert str(replay_p.resolve()) in res_default.commands["adapt"]
+    assert "--no-vocab-remap" not in res_default.commands["adapt"]
+
+    res_disabled = compile_traffic_draft(
+        trace_p,
+        tmp_path / "build_noremap",
+        target_model="Qwen/Qwen3-8B",
+        gpu_key="l40s",
+        dtype="bf16",
+        enable_vocab_remap=False,
+    )
+    assert "--no-vocab-remap" in res_disabled.commands["adapt"]
+
+
+def test_cli_jit_swap_wiring_and_json_output(tmp_path: Path) -> None:
+    """Verify `gpudyno jit swap` CLI arguments, --no-health-check, and structured JSON output."""
+    from typer.testing import CliRunner
+
+    from gpudyno.cli import app as cli_app
+
+    blue_srv, blue_url, _ = _start_mock_sse_backend("BLUE", chunk_delay_s=0.0)
+    green_srv, green_url, _ = _start_mock_sse_backend("GREEN", chunk_delay_s=0.0)
+    proxy_srv, proxy_state = create_jit_proxy_server(
+        upstream_url=blue_url,
+        output_jsonl=tmp_path / "cli_swap.jsonl",
+        host="127.0.0.1",
+        port=0,
+    )
+    proxy_url = f"http://127.0.0.1:{proxy_srv.server_address[1]}"
+    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+    proxy_thread.start()
+
+    try:
+        runner = CliRunner()
+        res = runner.invoke(
+            cli_app,
+            [
+                "jit",
+                "swap",
+                "--proxy",
+                proxy_url,
+                "--to",
+                green_url,
+                "--label",
+                "green_70b_jit",
+                "--no-health-check",
+                "--drain-timeout",
+                "5.0",
+                "--json",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.output)
+        assert payload["status"] == "swapped"
+        assert payload["from_url"] == blue_url
+        assert payload["to_url"] == green_url
+        assert payload["to_label"] == "green_70b_jit"
+        assert payload["health_check"] == "skipped"
+        assert payload["drained_cleanly"] is True
+        assert payload["generation"] == 1
+        assert proxy_state.upstream_url == green_url
+    finally:
+        proxy_srv.shutdown()
+        blue_srv.shutdown()
+        green_srv.shutdown()
+
+

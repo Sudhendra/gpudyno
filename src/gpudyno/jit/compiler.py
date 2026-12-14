@@ -45,6 +45,8 @@ from .schema import (
 # (Stock vs Generic EAGLE-3 vs gpudyno Traffic-Compiled EAGLE-3).
 GENERIC_EAGLE3_BASELINES: dict[str, str] = {
     "meta-llama/llama-3.3-70b-instruct": "yuhuili/EAGLE3-LLaMA3.3-Instruct-70B",
+    "redhatai/llama-3.3-70b-instruct-fp8-dynamic": "yuhuili/EAGLE3-LLaMA3.3-Instruct-70B",
+    "nvidia/llama-3.3-70b-instruct-fp8": "yuhuili/EAGLE3-LLaMA3.3-Instruct-70B",
     "llama-3.3-70b": "yuhuili/EAGLE3-LLaMA3.3-Instruct-70B",
     "meta-llama/meta-llama-3-8b-instruct": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
     "meta-llama/llama-3.1-8b-instruct": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
@@ -181,6 +183,8 @@ def compile_traffic_draft(
     lora_rank: int = 32,
     kl_anchor_weight: float = 0.1,
     generic_draft_model: str | None = None,
+    replay_jsonl: str | Path | None = None,
+    enable_vocab_remap: bool = True,
     scaling_sizes: tuple[int, ...] = (500, 1000, 2500, 5000),
     allow_oom_override: bool = False,
 ) -> CompileBuildResult:
@@ -250,13 +254,15 @@ def compile_traffic_draft(
     q_train_data = shlex.quote(str(train_raw_path.resolve()))
     q_holdout = shlex.quote(str(holdout_raw_path.resolve()))
 
-    # Native gpudyno OnlineEAGLE3Adapter invocation (no unverified external shell wrappers)
+    # Native gpudyno OnlineEAGLE3Adapter invocation (JIT Draft-Vocab Remapping is ON by default)
     adapt_cmd = (
         f"gpudyno jit adapt --target-model {q_target} --base-draft {q_generic} "
         f"--train-jsonl {q_train_data} --out-dir {q_draft_dir} "
         f"--mode {shlex.quote(mode)} --ttt-steps {ttt_steps} "
         f"--epochs {epochs} --lr {learning_rate} --kl-anchor {kl_anchor_weight}"
         + (f" --lora-rank {lora_rank}" if mode == "lora" else "")
+        + (f" --replay-jsonl {shlex.quote(str(Path(replay_jsonl).resolve()))}" if replay_jsonl is not None else "")
+        + (" --no-vocab-remap" if not enable_vocab_remap else "")
     )
 
     # Verified SGLang & vLLM 3-way apples-to-apples serving commands
@@ -329,6 +335,7 @@ def compile_traffic_draft(
         f"Leak-proof split verified: {split.train_groups} train groups, {split.holdout_groups} holdout groups, 0 overlap.",
         f"Frozen holdout SHA-256: {split.holdout_sha256[:16]}...",
         f"Scaling-law slices emitted: {', '.join(f'{k}={v}' for k, v in split.scaling_slices.items())}",
+        f"JIT Draft-Vocab Remapping: {'enabled by default' if enable_vocab_remap else 'disabled (--no-vocab-remap)'}",
     ]
 
     status = "WORKSPACE_READY"

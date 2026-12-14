@@ -284,101 +284,6 @@ def _capture_onpolicy_concurrent(
     return len(records)
 
 
-def _load_fp8_llama_70b_zero_oom(model_dir: str | Path, device: str = "cuda") -> Any:
-    """Load `RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic` in ~71.5 GB VRAM (NO 141 GB BF16 decompression!).
-
-    Keeps all 560 quantized decoder projections in native `torch.float8_e4m3fn` + per-channel
-    `weight_scale`, dequantizing each layer on-the-fly during forward pass.
-    """
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-    from safetensors.torch import load_file
-    from transformers import AutoConfig, AutoModelForCausalLM
-
-    class _FP8ChannelLinear(nn.Module):
-        def __init__(self, in_features: int, out_features: int) -> None:
-            super().__init__()
-            self.in_features = in_features
-            self.out_features = out_features
-            self.register_buffer("weight", torch.empty((out_features, in_features), dtype=torch.float8_e4m3fn))
-            self.register_buffer("weight_scale", torch.empty((out_features, 1), dtype=torch.bfloat16))
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            w = self.weight.to(x.dtype) * self.weight_scale.to(x.dtype)
-            return F.linear(x, w)
-
-    mdir = Path(model_dir)
-    t_cfg = AutoConfig.from_pretrained(str(mdir), trust_remote_code=True)
-    if hasattr(t_cfg, "quantization_config"):
-        delattr(t_cfg, "quantization_config")
-
-    with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(t_cfg, dtype=torch.bfloat16, trust_remote_code=True)
-
-    # Replace all 560 decoder-layer Linear modules with native FP8 wrappers (lm_head stays BF16)
-    fp8_count = 0
-    for layer in model.model.layers:
-        for parent, attr in (
-            (layer.self_attn, "q_proj"),
-            (layer.self_attn, "k_proj"),
-            (layer.self_attn, "v_proj"),
-            (layer.self_attn, "o_proj"),
-            (layer.mlp, "gate_proj"),
-            (layer.mlp, "up_proj"),
-            (layer.mlp, "down_proj"),
-        ):
-            orig = getattr(parent, attr)
-            setattr(parent, attr, _FP8ChannelLinear(orig.in_features, orig.out_features))
-            fp8_count += 1
-
-    # Load all safetensors shards directly onto CUDA with assign=True (peak ~71.5 GB VRAM!)
-    index_p = mdir / "model.safetensors.index.json"
-    if index_p.exists():
-        wm = json.loads(index_p.read_text(encoding="utf-8"))["weight_map"]
-        shard_files = sorted({mdir / fname for fname in wm.values()})
-    else:
-        shard_files = sorted(mdir.glob("*.safetensors"))
-
-    loaded_keys: set[str] = set()
-    for sp in shard_files:
-        sd = load_file(str(sp), device=device)
-        clean_sd: dict[str, torch.Tensor] = {}
-        for k, v in sd.items():
-            if k.endswith(".weight_scale"):
-                t = v.to(dtype=torch.bfloat16)
-                if t.ndim == 1:
-                    t = t.unsqueeze(-1)
-                clean_sd[k] = t
-            elif k.endswith(".weight") and v.dtype == torch.float8_e4m3fn:
-                clean_sd[k] = v
-            else:
-                clean_sd[k] = v.to(dtype=torch.bfloat16)
-            loaded_keys.add(k)
-        model.load_state_dict(clean_sd, strict=False, assign=True)
-        del sd, clean_sd
-
-    # Re-initialize non-persistent rotary embeddings on target device (was created on meta)
-    rot_cls = type(model.model.rotary_emb)
-    model.model.rotary_emb = rot_cls(config=t_cfg).to(device)
-    model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
-
-    # Verify zero remaining meta tensors
-    meta_left = [n for n, t in list(model.named_parameters()) + list(model.named_buffers()) if t.device.type == "meta"]
-    if meta_left:
-        raise RuntimeError(f"Remaining meta tensors after FP8 load: {meta_left[:10]}")
-
-    alloc_gb = torch.cuda.memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
-    print(
-        f"[fp8_loader] Loaded {len(loaded_keys)} tensors ({fp8_count} FP8 linears) on {device} | "
-        f"VRAM allocated={alloc_gb:.2f} GB",
-        flush=True,
-    )
-    return model
-
-
 def _extract_raw_target_features_70b(
     *,
     target_model: Any,
@@ -728,10 +633,12 @@ def run_milestone3_h200(
             flush=True,
         )
 
-        # Load 70B FP8 target model ONCE in native ~71.5 GB FP8 (zero BF16 decompression OOM!)
+        # Load 70B FP8 target model ONCE in native ~68 GB FP8 (zero BF16 decompression OOM!)
+        from gpudyno.jit.online_trainer import load_fp8_causal_lm_zero_oom
+
         t_load = time.perf_counter()
         t_cfg = AutoConfig.from_pretrained(target_local, trust_remote_code=True)
-        target_model = _load_fp8_llama_70b_zero_oom(target_local, device="cuda")
+        target_model = load_fp8_causal_lm_zero_oom(target_local, device="cuda")
         target_lm_head_cpu = target_model.get_output_embeddings().weight.detach().cpu().clone()
         num_layers = int(t_cfg.num_hidden_layers)
         base_draft_probe, _ = load_eagle3_checkpoint(draft_local, device="cpu", dtype=torch.bfloat16)

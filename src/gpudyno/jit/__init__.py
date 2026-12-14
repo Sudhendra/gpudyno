@@ -117,6 +117,7 @@ try:
     from .online_trainer import (
         AdaptRunReport,
         EpochMetrics,
+        FP8ChannelLinear,
         FrozenTargetTap,
         OnlineAdaptConfig,
         OnlineEAGLE3Adapter,
@@ -124,6 +125,8 @@ try:
         VocabCoverageStats,
         compute_ttt_batch_loss,
         compute_vocab_coverage,
+        inspect_fp8_safetensors_layers,
+        load_fp8_causal_lm_zero_oom,
         run_online_eagle3_adaptation,
     )
     from .vocab_remap import (
@@ -140,6 +143,7 @@ try:
             "Eagle3DraftModel",
             "EpochMetrics",
             "ExportVerificationReport",
+            "FP8ChannelLinear",
             "FrozenTargetTap",
             "LoRALinear",
             "OnlineAdaptConfig",
@@ -152,7 +156,9 @@ try:
             "create_synthetic_eagle3_checkpoint",
             "export_native_eagle3",
             "inject_eagle3_lora",
+            "inspect_fp8_safetensors_layers",
             "load_eagle3_checkpoint",
+            "load_fp8_causal_lm_zero_oom",
             "merge_eagle3_lora",
             "remap_eagle3_draft_vocab",
             "resolve_aux_hidden_state_layer_ids",

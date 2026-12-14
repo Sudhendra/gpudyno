@@ -51,6 +51,7 @@ from .jit import (
     generate_ed25519_keypair,
     generate_synthetic_domain_trace,
     render_dyno_markdown,
+    trigger_proxy_swap,
     verify_jit_endpoints,
     verify_receipt_integrity,
 )
@@ -1328,6 +1329,8 @@ def cmd_jit_compile(
     lora_rank: int = typer.Option(32, "--lora-rank", help="LoRA rank when adapt_mode=lora"),
     kl_anchor: float = typer.Option(0.1, "--kl-anchor", help="Base-drafter KL anti-forgetting anchor weight"),
     generic_draft: Optional[str] = typer.Option(None, "--generic-draft", help="Optional generic EAGLE-3 HF checkpoint for 3-way eval"),
+    replay_jsonl: Optional[Path] = typer.Option(None, "--replay-jsonl", exists=True, help="Optional general-chat replay JSONL to wire into the emitted adapt command"),
+    vocab_remap: bool = typer.Option(True, "--vocab-remap/--no-vocab-remap", help="Enable JIT Draft-Vocab Remapping (default ON)"),
     allow_oom_override: bool = typer.Option(False, "--allow-oom-override", help="Allow multi-GPU builds that exceed 1-GPU VRAM"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -1348,6 +1351,8 @@ def cmd_jit_compile(
         lora_rank=lora_rank,
         kl_anchor_weight=kl_anchor,
         generic_draft_model=generic_draft,
+        replay_jsonl=replay_jsonl,
+        enable_vocab_remap=vocab_remap,
         allow_oom_override=allow_oom_override,
     )
     if json_out:
@@ -1398,7 +1403,7 @@ def cmd_jit_adapt(
     max_samples: Optional[int] = typer.Option(None, "--max-samples", help="Optional cap on training samples for fast smoke tests"),
     cache_features: Optional[Path] = typer.Option(None, "--cache-features", help="Directory to cache extracted target hidden states for fast sweeps"),
     disable_thinking: bool = typer.Option(False, "--disable-thinking", help="Pass enable_thinking=False to apply_chat_template (e.g. Qwen3 non-thinking traffic)"),
-    vocab_remap: bool = typer.Option(False, "--vocab-remap", help="JIT Draft-Vocab Remapping: replace cold unused d2t/t2d slots with hot domain OOV tokens"),
+    vocab_remap: bool = typer.Option(True, "--vocab-remap/--no-vocab-remap", help="JIT Draft-Vocab Remapping (default ON): replace cold unused d2t/t2d slots with hot domain OOV tokens"),
     max_remap_tokens: int = typer.Option(2048, "--max-remap-tokens", help="Max cold draft-vocab slots to remap when --vocab-remap is enabled"),
     min_oov_freq: int = typer.Option(2, "--min-oov-freq", help="Minimum train frequency for an OOV token to be promoted"),
     dtype: str = typer.Option("bfloat16", "--dtype"),
@@ -1553,6 +1558,50 @@ def cmd_jit_verify(
         console.print(f"  [dim]-[/dim] {r}")
     if rep["verdict"] in ("HOLDOUT_INTEGRITY_FAILED", "NODE_DRIFT_INVALID", "LOSSLESS_PARITY_FAILED", "SLA_BREACHED"):
         raise typer.Exit(1)
+
+
+@jit_app.command("swap")
+def cmd_jit_swap(
+    proxy: str = typer.Option("http://127.0.0.1:8080", "--proxy", help="Running `gpudyno jit proxy` base URL"),
+    to: str = typer.Option(..., "--to", help="Green upstream serving URL to hot-swap traffic onto"),
+    label: str = typer.Option("jit_compiled", "--label", help="Human-readable label for the new active upstream"),
+    health_check: bool = typer.Option(True, "--health-check/--no-health-check", help="Verify `/health` or `/v1/models` on Green before flipping traffic"),
+    drain_timeout: float = typer.Option(30.0, "--drain-timeout", help="Max seconds to drain in-flight Blue SSE streams"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Zero-downtime Blue/Green hot-swap of a running `gpudyno jit proxy` onto a compiled upstream."""
+    try:
+        rcpt = trigger_proxy_swap(
+            proxy_url=proxy,
+            new_upstream_url=to,
+            label=label,
+            health_check=health_check,
+            drain_timeout_s=drain_timeout,
+        )
+    except Exception as exc:
+        if json_out:
+            typer.echo(json.dumps({"status": "swap_failed", "proxy_url": proxy, "to_url": to, "error": str(exc)}, indent=2))
+        else:
+            console.print(f"[red]gpudyno jit swap failed:[/red] {exc}")
+        raise typer.Exit(1)
+
+    if json_out:
+        typer.echo(json.dumps(rcpt.to_dict(), indent=2))
+        return
+
+    dcol = "green" if rcpt.drained_cleanly else "yellow"
+    console.print(
+        f"[bold]gpudyno jit swap[/bold]  [green]{rcpt.status.upper()}[/green]  "
+        f"[dim](gen={rcpt.generation} | {rcpt.from_url} -> {rcpt.to_url})[/dim]"
+    )
+    console.print(
+        f"  health       {rcpt.health_check}   label={rcpt.to_label}"
+    )
+    console.print(
+        f"  drain        [{dcol}]clean={rcpt.drained_cleanly}[/{dcol}]   "
+        f"inflight_at_swap={rcpt.inflight_on_old_at_swap}   remaining={rcpt.remaining_inflight_after_drain}   "
+        f"drain_ms={rcpt.drain_ms:.2f}"
+    )
 
 
 @jit_app.command("keygen")
