@@ -540,8 +540,15 @@ def compute_ttt_batch_loss(
                 base_logits_list = _unroll_ttt_logits(draft_model, embeds_all, aux_hidden, attention_mask, ttt_steps)
             set_lora_enabled(draft_model, True)
         elif base_draft_model is not None:
+            base_dtype = base_draft_model.norm.weight.dtype
             with torch.no_grad():
-                base_logits_list = _unroll_ttt_logits(base_draft_model, embeds_all, aux_hidden, attention_mask, ttt_steps)
+                base_logits_list = _unroll_ttt_logits(
+                    base_draft_model,
+                    embeds_all.to(base_dtype),
+                    aux_hidden.to(base_dtype),
+                    attention_mask,
+                    ttt_steps,
+                )
 
     adapt_logits_list = _unroll_ttt_logits(draft_model, embeds_all, aux_hidden, attention_mask, ttt_steps)
 
@@ -726,10 +733,15 @@ class OnlineEAGLE3Adapter:
                 self.base_draft_model.eval()
                 for p in self.base_draft_model.parameters():
                     p.requires_grad_(False)
+            # Keep trainable full-draft weights in fp32 master precision to prevent
+            # bf16 mantissa underflow at small learning rates (e.g. 1e-5..5e-5);
+            # export_native_eagle3 casts weights back to exact source bf16/fp16 dtypes.
             for name, p in self.draft_model.named_parameters():
                 if name.startswith("embed_tokens"):
                     p.requires_grad_(False)
                 else:
+                    if p.is_floating_point() and p.dtype != torch.float32:
+                        p.data = p.data.to(torch.float32)
                     p.requires_grad_(True)
         else:
             raise ValueError(f"Unsupported adapt_mode '{self.config.adapt_mode}'. Use 'lora' or 'full_draft'.")
@@ -781,7 +793,11 @@ class OnlineEAGLE3Adapter:
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
 
         use_lora_anchor = self.config.adapt_mode.lower().strip() == "lora"
-        use_cuda_amp = self.device.type == "cuda" and model_dtype in (torch.bfloat16, torch.float16)
+        # Use BF16 autocast on CUDA for both LoRA (bf16 base) and full_draft (fp32 master weights)
+        amp_dtype = model_dtype if model_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        use_cuda_amp = self.device.type == "cuda" and (
+            model_dtype in (torch.bfloat16, torch.float16) or self.config.adapt_mode.lower().strip() == "full_draft"
+        )
 
         epoch_reports: list[EpochMetrics] = []
         indices = list(range(len(samples)))
@@ -805,7 +821,7 @@ class OnlineEAGLE3Adapter:
                 batch = _collate_prepared_batch(batch_samples, self.device, model_dtype)
 
                 if use_cuda_amp:
-                    with torch.amp.autocast("cuda", dtype=model_dtype):
+                    with torch.amp.autocast("cuda", dtype=amp_dtype):
                         loss, st = compute_ttt_batch_loss(
                             self.draft_model,
                             self.embed_tokens,
