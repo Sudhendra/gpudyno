@@ -56,6 +56,8 @@ HF_CATALOG_ALIASES: dict[str, str] = {
     "meta-llama/llama-3.1-8b-instruct": "llama-3-8b",
     "meta-llama/llama-3.3-70b-instruct": "llama-3.3-70b",
     "meta-llama/meta-llama-3-70b-instruct": "llama-3-70b",
+    "redhatai/llama-3.3-70b-instruct-fp8-dynamic": "llama-3.3-70b",
+    "neuralmagic/llama-3.3-70b-instruct-fp8-dynamic": "llama-3.3-70b",
     "qwen/qwen3-8b": "qwen-3-8b",
     "qwen/qwen3-30b-a3b": "qwen-3-30b-a3b",
     "qwen/qwen3-32b": "qwen-3-32b",

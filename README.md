@@ -99,7 +99,7 @@ Remapping only `160 / 32,000` cold draft slots (`0.5%`) reduced unseen holdout O
 Requires Python 3.11+ and PyTorch (CUDA GPU required for `gpudyno jit adapt`; CPU-only works for proxy, split, and preflight checks).
 
 ```bash
-pip install -e .
+pip install -e ".[jit]"
 ```
 
 ```bash
