@@ -52,6 +52,7 @@ from .signing import (
     verify_receipt_integrity,
 )
 from .verifier import (
+    SpecMetricsPoller,
     bootstrap_paired_speedup_ci,
     evaluate_lossless_parity,
     extract_spec_metrics_delta,
@@ -68,6 +69,7 @@ __all__ = [
     "JITProxyState",
     "LosslessParityReport",
     "SplitManifest",
+    "SpecMetricsPoller",
     "TrafficAnalysis",
     "TrafficRecord",
     "UpstreamEndpoint",

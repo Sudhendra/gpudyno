@@ -347,3 +347,33 @@ def test_concurrency_crossover_summary() -> None:
     assert out["first_concurrency_stock_catches_jit"] == 32
     assert out["rows"][0]["jit_vs_stock_agg_x"] == 3.0
     assert out["rows"][0]["jit_vs_generic_gain_pct"] == 50.0
+
+
+def test_periodic_spec_accept_length_fixes_last_window_gauge_bias() -> None:
+    """Verify periodic `/metrics` gauge averaging overrides noisy last-batch-window gauge while preferring cumulative counters."""
+    from gpudyno.jit import extract_spec_metrics_delta
+
+    # Case 1: SGLang gauge-only server where final prompt dropped to 2.0, while true run-wide samples averaged 4.5
+    snaps = [
+        {"sglang:spec_accept_length": 5.0, "sglang:spec_accept_rate": 0.65},
+        {"sglang:spec_accept_length": 4.8, "sglang:spec_accept_rate": 0.62},
+        {"sglang:spec_accept_length": 5.2, "sglang:spec_accept_rate": 0.68},
+        {"sglang:spec_accept_length": 3.0, "sglang:spec_accept_rate": 0.35},
+    ]
+    d_periodic = extract_spec_metrics_delta(
+        before={"sglang:spec_accept_length": 0.0},
+        after={"sglang:spec_accept_length": 2.0, "sglang:spec_accept_rate": 0.14},
+        periodic_samples=snaps,
+    )
+    assert d_periodic["mean_accept_length"] == 4.5
+    assert d_periodic["spec_metrics_source"] == "periodic_gauge_mean(n=4)"
+
+    # Case 2: Cumulative counters take priority over periodic gauges when available
+    d_cum = extract_spec_metrics_delta(
+        before={"vllm:spec_decode_num_accepted_tokens_total": 100.0, "vllm:spec_decode_num_drafts_total": 50.0},
+        after={"vllm:spec_decode_num_accepted_tokens_total": 400.0, "vllm:spec_decode_num_drafts_total": 150.0},
+        periodic_samples=snaps,
+    )
+    assert d_cum["mean_accept_length"] == 4.0
+    assert d_cum["spec_metrics_source"] == "cumulative_counters"
+

@@ -19,9 +19,8 @@ from typing import Any, Sequence
 from .schema import TrafficRecord
 from .verifier import (
     SingleRequestResult,
+    SpecMetricsPoller,
     _call_openai_endpoint,
-    extract_spec_metrics_delta,
-    scrape_endpoint_metrics,
 )
 
 
@@ -85,33 +84,32 @@ def measure_concurrency_point(
             chat_template_kwargs=chat_template_kwargs,
         )
 
-    m0 = scrape_endpoint_metrics(endpoint_url)
     t0 = time.perf_counter()
     results: list[SingleRequestResult] = [None] * len(recs)  # type: ignore[list-item]
-    with ThreadPoolExecutor(max_workers=c) as pool:
-        futs = {
-            pool.submit(
-                _call_openai_endpoint,
-                endpoint_url,
-                rec,
-                model_override=model_override,
-                max_tokens_override=max_tokens_override,
-                timeout_s=timeout_s,
-                chat_template_kwargs=chat_template_kwargs,
-            ): idx
-            for idx, rec in enumerate(recs)
-        }
-        for fut in as_completed(futs):
-            idx = futs[fut]
-            results[idx] = fut.result()
+    with SpecMetricsPoller(endpoint_url, interval_s=1.5) as poller:
+        with ThreadPoolExecutor(max_workers=c) as pool:
+            futs = {
+                pool.submit(
+                    _call_openai_endpoint,
+                    endpoint_url,
+                    rec,
+                    model_override=model_override,
+                    max_tokens_override=max_tokens_override,
+                    timeout_s=timeout_s,
+                    chat_template_kwargs=chat_template_kwargs,
+                ): idx
+                for idx, rec in enumerate(recs)
+            }
+            for fut in as_completed(futs):
+                idx = futs[fut]
+                results[idx] = fut.result()
     wall_s = max(1e-6, time.perf_counter() - t0)
-    m1 = scrape_endpoint_metrics(endpoint_url)
-    delta = extract_spec_metrics_delta(m0, m1)
+    delta = poller.delta()
 
-    ok_res = [r for r in results if r.ok and r.completion_tokens > 0]
-    total_out = sum(r.completion_tokens for r in ok_res)
+    ok_res = [r for r in results if r.ok and r.output_tokens > 0]
+    total_out = sum(r.output_tokens for r in ok_res)
     agg_tok_s = total_out / wall_s
-    per_user_tok_s = [r.completion_tokens / max(1e-6, r.total_ms / 1000.0) for r in ok_res]
+    per_user_tok_s = [r.output_tokens / max(1e-6, r.total_ms / 1000.0) for r in ok_res]
     tpots = [r.tpot_ms for r in ok_res if r.tpot_ms > 0]
     ttfts = [r.ttft_ms for r in ok_res if r.ttft_ms > 0]
     usd_per_1m = (hourly_rate_usd / 3600.0) * (1_000_000.0 / max(agg_tok_s, 1e-6))

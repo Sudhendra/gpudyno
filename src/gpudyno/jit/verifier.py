@@ -21,11 +21,13 @@ import json
 import math
 import random
 import re
+import statistics
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from ..hardware import DEFAULT_HOURLY_RATES
 from ..verifier import certify_receipt
@@ -120,44 +122,102 @@ def scrape_endpoint_metrics(base_url: str, timeout_s: float = 5.0) -> dict[str, 
         conn.close()
 
 
-def extract_spec_metrics_delta(before: dict[str, float], after: dict[str, float]) -> dict[str, float | None]:
-    """Compute measured speculative acceptance length, acceptance rate, cache hit rate, and preemptions."""
+def extract_spec_metrics_delta(
+    before: dict[str, float],
+    after: dict[str, float],
+    periodic_samples: Sequence[dict[str, float]] = (),
+) -> dict[str, Any]:
+    """Compute measured speculative acceptance length, acceptance rate, cache hit rate, and preemptions.
+
+    Priority order (Zero-Gimmicks accuracy):
+      1. Cumulative counters (`spec_decode_num_accepted_tokens_total` / `spec_decode_num_drafts_total`,
+         or histogram `_sum`/`_count` if exposed by SGLang/vLLM).
+      2. Run-wide mean across `periodic_samples` collected every ~2s during the evaluation loop
+         (fixes SGLang's Prometheus `spec_accept_length` gauge only reflecting the final batch window).
+      3. Single end-of-run `after` gauge fallback when no periodic samples were passed.
+    """
     accept_len: float | None = None
     accept_rate: float | None = None
     cache_hit: float | None = None
     preemptions_delta: float | None = None
+    source = "none"
 
-    # 1. vLLM counters (preferred delta calculation when available)
-    acc_key = next((k for k in after if "spec_decode_num_accepted_tokens_total" in k), None)
-    draft_tok_key = next((k for k in after if "spec_decode_num_draft_tokens_total" in k), None)
-    drafts_key = next((k for k in after if "spec_decode_num_drafts_total" in k), None)
+    # 1a. Cumulative counters (vLLM or SGLang counter variants when exposed)
+    acc_key = next(
+        (k for k in after if "spec_decode_num_accepted_tokens_total" in k or "spec_num_accepted_tokens_total" in k),
+        None,
+    )
+    draft_tok_key = next(
+        (k for k in after if "spec_decode_num_draft_tokens_total" in k or "spec_num_draft_tokens_total" in k),
+        None,
+    )
+    drafts_key = next(
+        (k for k in after if "spec_decode_num_drafts_total" in k or "spec_verify_ct_total" in k),
+        None,
+    )
     if acc_key and drafts_key:
         d_acc = after[acc_key] - before.get(acc_key, 0.0)
         d_drafts = after[drafts_key] - before.get(drafts_key, 0.0)
         if d_drafts > 0:
             accept_len = round(1.0 + max(0.0, d_acc / d_drafts), 3)
+            source = "cumulative_counters"
     if acc_key and draft_tok_key:
         d_acc = after[acc_key] - before.get(acc_key, 0.0)
         d_dtok = after[draft_tok_key] - before.get(draft_tok_key, 0.0)
         if d_dtok > 0:
             accept_rate = round(max(0.0, min(1.0, d_acc / d_dtok)), 4)
 
-    # 2. SGLang gauges / counters fallback
+    # 1b. Prometheus histogram `_sum` / `_count` delta (exact run-wide mean if exposed)
     if accept_len is None:
-        sg_len_key = next((k for k in after if "spec_accept_length" in k), None)
+        sum_k = next((k for k in after if "spec_accept_length_sum" in k), None)
+        cnt_k = next((k for k in after if "spec_accept_length_count" in k), None)
+        if sum_k and cnt_k:
+            d_sum = after[sum_k] - before.get(sum_k, 0.0)
+            d_cnt = after[cnt_k] - before.get(cnt_k, 0.0)
+            if d_cnt > 0:
+                accept_len = round(max(0.0, d_sum / d_cnt), 3)
+                source = "histogram_delta"
+
+    # 2. Periodic gauge mean across the entire eval run (fixes SGLang last-batch-window gauge bias!)
+    sampled_lens: list[float] = []
+    sampled_rates: list[float] = []
+    for snap in periodic_samples:
+        lk = next((k for k in snap if "spec_accept_length" in k and not k.endswith(("_sum", "_count", "_bucket"))), None)
+        if lk is not None and float(snap[lk]) > 0.0:
+            sampled_lens.append(float(snap[lk]))
+        rk = next((k for k in snap if "spec_accept_rate" in k and not k.endswith(("_sum", "_count", "_bucket"))), None)
+        if rk is not None and float(snap[rk]) > 0.0:
+            sampled_rates.append(float(snap[rk]))
+
+    if accept_len is None and sampled_lens:
+        accept_len = round(statistics.mean(sampled_lens), 3)
+        source = f"periodic_gauge_mean(n={len(sampled_lens)})"
+    if accept_rate is None and sampled_rates:
+        accept_rate = round(statistics.mean(sampled_rates), 4)
+
+    # 3. Single end-of-run gauge fallback
+    if accept_len is None:
+        sg_len_key = next(
+            (k for k in after if "spec_accept_length" in k and not k.endswith(("_sum", "_count", "_bucket"))),
+            None,
+        )
         if sg_len_key is not None:
             accept_len = round(float(after[sg_len_key]), 3)
+            source = "end_gauge"
     if accept_rate is None:
-        sg_rate_key = next((k for k in after if "spec_accept_rate" in k), None)
+        sg_rate_key = next(
+            (k for k in after if "spec_accept_rate" in k and not k.endswith(("_sum", "_count", "_bucket"))),
+            None,
+        )
         if sg_rate_key is not None:
             accept_rate = round(float(after[sg_rate_key]), 4)
 
-    # 3. Prefix/radix cache hit rate
+    # 4. Prefix/radix cache hit rate
     cache_key = next((k for k in after if "cache_hit_rate" in k or "prefix_cache_hit_rate" in k), None)
     if cache_key is not None:
         cache_hit = round(float(after[cache_key]), 4)
 
-    # 4. Preemptions / KV retractions
+    # 5. Preemptions / KV retractions
     pre_key = next((k for k in after if "num_preemptions_total" in k or "retract" in k), None)
     if pre_key is not None:
         preemptions_delta = round(max(0.0, after[pre_key] - before.get(pre_key, 0.0)), 2)
@@ -167,7 +227,51 @@ def extract_spec_metrics_delta(before: dict[str, float], after: dict[str, float]
         "spec_accept_rate": accept_rate,
         "prefix_cache_hit_rate": cache_hit,
         "preemptions_delta": preemptions_delta,
+        "spec_metrics_source": source,
+        "spec_gauge_samples": len(sampled_lens),
     }
+
+
+class SpecMetricsPoller:
+    """Background `/metrics` poller (default 2.0s) to capture run-wide mean `spec_accept_length`.
+
+    Fixes SGLang's Prometheus gauge reporting only the last batch window by periodically
+    sampling `/metrics` throughout the evaluation loop while still preferring exact
+    cumulative counters or histograms whenever exposed.
+    """
+
+    def __init__(self, endpoint_url: str, interval_s: float = 2.0) -> None:
+        self.endpoint_url = endpoint_url
+        self.interval_s = max(0.2, float(interval_s))
+        self.before: dict[str, float] = {}
+        self.after: dict[str, float] = {}
+        self.samples: list[dict[str, float]] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_s):
+            snap = scrape_endpoint_metrics(self.endpoint_url, timeout_s=2.0)
+            if snap:
+                self.samples.append(snap)
+
+    def __enter__(self) -> "SpecMetricsPoller":
+        self.before = scrape_endpoint_metrics(self.endpoint_url)
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+        self.after = scrape_endpoint_metrics(self.endpoint_url)
+        if self.after:
+            self.samples.append(self.after)
+
+    def delta(self) -> dict[str, Any]:
+        return extract_spec_metrics_delta(self.before, self.after, periodic_samples=self.samples)
 
 
 @dataclass
