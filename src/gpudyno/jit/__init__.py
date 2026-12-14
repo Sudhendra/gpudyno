@@ -2,8 +2,9 @@
 
 Traffic-Compiled Inference:
   - `proxy`:   Drop-in OpenAI-compatible reverse proxy capturing live vLLM/SGLang traffic & TTFT/TPOT.
-  - `analyze`: Computes traffic predictability, HBM decode regime, VRAM fit, and modeled speedup.
-  - `compile`: Builds leak-proof 80/20 splits, nested scaling-law slices, and SpecForge/Speculators EAGLE-3 pipelines.
+  - `analyze`: Computes measured traffic predictability, decode regime, and deterministic VRAM fit.
+  - `compile`: Builds leak-proof 80/20 splits, nested scaling-law slices, and native OnlineEAGLE3Adapter workspaces.
+  - `adapt`:   Native PyTorch/CUDA `OnlineEAGLE3Adapter` (TTT KL + base-drafter KL anchor + safetensors merge).
   - `verify`:  Anti-cheat interleaved paired dyno verifier proving lossless parity + hardware-normalized speedup.
   - `signing`: Canonical SHA-256 + Ed25519 detached signatures for tamper-evident receipts.
 """
@@ -75,3 +76,60 @@ __all__ = [
     "verify_receipt_integrity",
     "write_traffic_jsonl",
 ]
+
+try:
+    from .eagle3_arch import (
+        CheckpointKeyLayout,
+        EAGLE3_CANONICAL_15_KEYS,
+        Eagle3DraftConfig,
+        Eagle3DraftModel,
+        ExportVerificationReport,
+        LoRALinear,
+        create_synthetic_eagle3_checkpoint,
+        export_native_eagle3,
+        inject_eagle3_lora,
+        load_eagle3_checkpoint,
+        merge_eagle3_lora,
+        resolve_aux_hidden_state_layer_ids,
+    )
+    from .online_trainer import (
+        AdaptRunReport,
+        EpochMetrics,
+        FrozenTargetTap,
+        OnlineAdaptConfig,
+        OnlineEAGLE3Adapter,
+        PreparedSample,
+        VocabCoverageStats,
+        compute_ttt_batch_loss,
+        compute_vocab_coverage,
+        run_online_eagle3_adaptation,
+    )
+
+    __all__.extend(
+        [
+            "AdaptRunReport",
+            "CheckpointKeyLayout",
+            "EAGLE3_CANONICAL_15_KEYS",
+            "Eagle3DraftConfig",
+            "Eagle3DraftModel",
+            "EpochMetrics",
+            "ExportVerificationReport",
+            "FrozenTargetTap",
+            "LoRALinear",
+            "OnlineAdaptConfig",
+            "OnlineEAGLE3Adapter",
+            "PreparedSample",
+            "VocabCoverageStats",
+            "compute_ttt_batch_loss",
+            "compute_vocab_coverage",
+            "create_synthetic_eagle3_checkpoint",
+            "export_native_eagle3",
+            "inject_eagle3_lora",
+            "load_eagle3_checkpoint",
+            "merge_eagle3_lora",
+            "resolve_aux_hidden_state_layer_ids",
+            "run_online_eagle3_adaptation",
+        ]
+    )
+except ImportError:
+    pass

@@ -165,7 +165,7 @@ def analyze_traffic_records(
     gpu_key: str = "h200",
     dtype: str = "fp8",
 ) -> TrafficAnalysis:
-    """Analyze captured traffic to quantify JIT speculative-compilation readiness & modeled speedup."""
+    """Analyze captured traffic to report measured traffic stats and deterministic VRAM fit."""
     gk = gpu_key.lower()
     hw = SPECS.get(gk, SPECS["h200"])
     valid = [r for r in records if r.status_code == 200 and r.completion_text.strip()]
@@ -203,10 +203,6 @@ def analyze_traffic_records(
             eagle3_draft_gb=draft_gb,
             gpu_vram_gb=hw.hbm_capacity_gb,
             draft_fits_vram=draft_fits,
-            breakeven_accept_len=1.35,
-            projected_generic_accept_len=2.4,
-            projected_compiled_accept_len=2.4,
-            projected_lossless_speedup_range=[1.0, 1.0],
             jit_readiness="NEED_MORE_SAMPLES",
             recommendations=["Capture at least 100+ real traffic completions with `gpudyno jit proxy` before compiling."],
         )
@@ -249,29 +245,13 @@ def analyze_traffic_records(
         except Exception:
             est_conc = 1.0
 
-    # Determine physics regime
+    # Determine physics regime from measured prompt/completion lengths and arrival concurrency
     if est_conc >= 48.0:
         regime = "HIGH_CONCURRENCY_COMPUTE_BOUND"
     elif mean_p > 8.0 * max(1.0, mean_c) and mean_c < 40.0:
         regime = "PREFILL_HEAVY"
     else:
         regime = "HBM_DECODE_SWEET_SPOT"
-
-    # Breakeven acceptance length accounts for draft forward + tree verification overhead (~15-30%)
-    draft_overhead = 0.22 if mspec.active_params_b >= 20.0 else 0.30
-    breakeven_tau = round(1.0 + draft_overhead + 0.12, 2)
-
-    # Honest MODELED projection of traffic-compiled EAGLE-3 acceptance length from structural signals
-    generic_tau = round(2.2 + 0.6 * json_code_ratio, 2)
-    compiled_tau = round(
-        min(8.5, max(generic_tau + 0.4, 2.6 + 3.6 * trigram_pred + 1.4 * json_code_ratio + 0.8 * prefix_reuse)),
-        2,
-    )
-    # Effective lossless decode speedup = tau / (1 + draft_overhead), attenuated by concurrency
-    conc_atten = 1.0 if est_conc <= 8 else (0.80 if est_conc <= 24 else 0.55)
-    est_speedup_mid = max(1.0, (compiled_tau / (1.0 + draft_overhead)) * conc_atten)
-    speedup_lo = round(max(1.0, est_speedup_mid * 0.78), 2)
-    speedup_hi = round(max(speedup_lo, est_speedup_mid * 1.15), 2)
 
     recs: list[str] = []
     if not draft_fits:
@@ -306,7 +286,7 @@ def analyze_traffic_records(
         )
         recs.append(
             f"Next step: run `gpudyno jit compile {source_path} --target-model {resolved_model_name} --gpu {gk}` "
-            "to build the leak-proof 80/20 split and EAGLE-3 training pipeline."
+            "to build the leak-proof 80/20 split and online EAGLE-3 adaptation workspace, then measure real tok/s with `gpudyno jit verify`."
         )
 
     return TrafficAnalysis(
@@ -332,10 +312,6 @@ def analyze_traffic_records(
         eagle3_draft_gb=draft_gb,
         gpu_vram_gb=hw.hbm_capacity_gb,
         draft_fits_vram=draft_fits,
-        breakeven_accept_len=breakeven_tau,
-        projected_generic_accept_len=generic_tau,
-        projected_compiled_accept_len=compiled_tau,
-        projected_lossless_speedup_range=[speedup_lo, speedup_hi],
         jit_readiness=readiness,
         recommendations=recs,
     )

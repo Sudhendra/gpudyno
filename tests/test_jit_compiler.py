@@ -86,8 +86,12 @@ def test_redaction_and_traffic_analysis(tmp_path: Path):
     assert analysis.output_trigram_predictability > 0.50
     assert analysis.json_or_code_ratio > 0.90
     assert analysis.jit_readiness == "READY"
-    assert analysis.projected_compiled_accept_len > analysis.projected_generic_accept_len
-    assert analysis.evidence_level == "MODELED_FROM_TRAFFIC_STATS"
+    assert analysis.evidence_level == "MEASURED_TRAFFIC_STATS_ONLY"
+    # Zero-Gimmicks Charter: no fabricated projected speedup fields may exist
+    an_dict = analysis.to_dict()
+    assert "projected_generic_accept_len" not in an_dict
+    assert "projected_compiled_accept_len" not in an_dict
+    assert "projected_lossless_speedup_range" not in an_dict
 
 
 def test_leak_proof_split_compile_workspace_and_vram_gate(tmp_path: Path):
@@ -106,24 +110,25 @@ def test_leak_proof_split_compile_workspace_and_vram_gate(tmp_path: Path):
         out_dir=build_dir,
         target_model="meta-llama/Llama-3.3-70B-Instruct",
         engine="sglang",
-        backend="specforge",
+        adapt_mode="lora",
         gpu_key="h200",
         dtype="fp8",
     )
     assert res.status == "WORKSPACE_READY"
     assert res.split_manifest["group_overlap_count"] == 0
     assert len(res.split_manifest["holdout_sha256"]) == 64
-    assert (build_dir / "train_specforge.jsonl").exists()
-    assert (build_dir / "train_speculators.jsonl").exists()
-    assert (build_dir / "train_specforge.sh").exists()
+    assert (build_dir / "train.jsonl").exists()
+    assert (build_dir / "holdout.jsonl").exists()
+    assert (build_dir / "serve_stock.sh").exists()
+    assert (build_dir / "serve_generic_eagle3.sh").exists()
     assert (build_dir / "serve_jit_compiled.sh").exists()
     assert (build_dir / "verify_3way.sh").exists()
-
-    # Check ShareGPT & Speculators output formats
-    sf_first = json.loads((build_dir / "train_specforge.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert "conversations" in sf_first and sf_first["conversations"][-1]["from"] == "gpt"
-    sp_first = json.loads((build_dir / "train_speculators.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert "messages" in sp_first and sp_first["messages"][-1]["role"] == "assistant"
+    assert "gpudyno jit adapt" in res.commands["adapt"]
+    # Zero-Gimmicks Charter: no unverified SpecForge / Speculators bash wrappers
+    assert not (build_dir / "train_specforge.sh").exists()
+    assert not (build_dir / "train_speculators.sh").exists()
+    assert not (build_dir / "train_specforge.jsonl").exists()
+    assert not (build_dir / "train_speculators.jsonl").exists()
 
     # Pre-flight VRAM gate must block 671B BF16 on 1x H200 unless overridden
     oom_res = compile_traffic_draft(
@@ -366,6 +371,8 @@ def test_live_loopback_proxy_compile_and_3way_dyno_verify(tmp_path: Path):
             traffic_jsonl=trace_path,
             out_dir=build_dir,
             target_model="meta-llama/Llama-3.3-70B-Instruct",
+            gpu_key="h200",
+            dtype="fp8",
             holdout_ratio=0.40,
         )
         assert comp.status == "WORKSPACE_READY"
@@ -471,6 +478,10 @@ def test_jit_cli_commands_smoke(tmp_path: Path):
             str(trace_p),
             "--target-model",
             "meta-llama/Llama-3.3-70B-Instruct",
+            "--gpu",
+            "h200",
+            "--dtype",
+            "fp8",
             "--out-dir",
             str(build_dir),
             "--json",

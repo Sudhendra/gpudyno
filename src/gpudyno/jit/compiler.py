@@ -1,15 +1,20 @@
 """Automated traffic-to-EAGLE-3 draft compiler (`gpudyno jit compile`).
 
-Takes captured production traffic JSONL and compiles a reproducible, leak-proof
-training + 3-way verification workspace targeting:
-  - SGLang via `sgl-project/SpecForge` (EAGLE-3 / P-EAGLE)
-  - vLLM   via `vllm-project/Speculators` (EAGLE-3 / P-EAGLE)
+Takes captured production traffic JSONL and builds a reproducible, leak-proof
+online EAGLE-3 adaptation + 3-way verification workspace targeting:
+  - SGLang (`python3 -m sglang.launch_server --speculative-algorithm EAGLE3 ...`)
+  - vLLM   (`vllm serve ... --speculative-config '{"method":"eagle3",...}'`)
+
+Training is performed natively by `gpudyno.jit.online_trainer.OnlineEAGLE3Adapter`
+(PyTorch/CUDA TTT multi-step unrolled forward KL + base-drafter KL anti-forgetting
+anchor + zero-overhead native `safetensors` merger/exporter). No unverified
+third-party shell wrappers are generated.
 
 Crucial guarantees:
   1. Prefix/session-grouped 80/20 split -> ZERO group overlap between train & holdout.
   2. Frozen `holdout.jsonl` SHA-256 recorded in `split_manifest.json` so `gpudyno jit verify`
      can prove the evaluation traffic was never seen during draft compilation.
-  3. Nested scaling-law slices inside `train.jsonl` (e.g. 1k / 5k / 20k / all) all scored
+  3. Nested scaling-law slices inside `train.jsonl` (e.g. 500 / 1k / 2.5k / 5k / all) all scored
      against the exact same frozen holdout.
   4. CPU pre-flight VRAM gate checks target + EAGLE-3 draft + KV headroom before burning GPU hours.
 """
@@ -20,9 +25,7 @@ import hashlib
 import json
 import os
 import shlex
-import shutil
 import stat
-import subprocess
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -38,19 +41,21 @@ from .schema import (
     write_traffic_jsonl,
 )
 
-# Reference generic off-the-shelf EAGLE-3 checkpoints for apples-to-apples 3-way benchmarking
+# Verified off-the-shelf generic EAGLE-3 checkpoints for apples-to-apples 3-way benchmarking
 # (Stock vs Generic EAGLE-3 vs gpudyno Traffic-Compiled EAGLE-3).
 GENERIC_EAGLE3_BASELINES: dict[str, str] = {
     "meta-llama/llama-3.3-70b-instruct": "yuhuili/EAGLE3-LLaMA3.3-Instruct-70B",
     "llama-3.3-70b": "yuhuili/EAGLE3-LLaMA3.3-Instruct-70B",
     "meta-llama/meta-llama-3-8b-instruct": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
+    "meta-llama/llama-3.1-8b-instruct": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
     "llama-3-8b": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
     "qwen/qwen3-8b": "AngelSlim/Qwen3-8B_eagle3",
     "qwen-3-8b": "AngelSlim/Qwen3-8B_eagle3",
+    "qwen/qwen3-14b": "AngelSlim/Qwen3-14B_eagle3",
     "qwen/qwen3-32b": "AngelSlim/Qwen3-32B_eagle3",
     "qwen-3-32b": "AngelSlim/Qwen3-32B_eagle3",
-    "qwen/qwen3-30b-a3b": "AngelSlim/Qwen3-30B-A3B_eagle3",
-    "qwen-3-30b-a3b": "AngelSlim/Qwen3-30B-A3B_eagle3",
+    "qwen/qwen3-30b-a3b": "AngelSlim/Qwen3-a3B_eagle3",
+    "qwen-3-30b-a3b": "AngelSlim/Qwen3-a3B_eagle3",
     "deepseek-ai/deepseek-r1-distill-llama-8b": "yuhuili/EAGLE3-DeepSeek-R1-Distill-LLaMA-8B",
 }
 
@@ -130,40 +135,6 @@ def split_traffic_leak_proof(
     return train_recs, holdout_recs, manifest
 
 
-def _to_specforge_sharegpt(rec: TrafficRecord) -> dict[str, Any]:
-    """Convert TrafficRecord to ShareGPT conversation schema used by `sgl-project/SpecForge`."""
-    role_map = {"system": "system", "user": "human", "assistant": "gpt"}
-    convs: list[dict[str, str]] = []
-    for m in rec.messages:
-        role = role_map.get(str(m.get("role", "user")).lower(), "human")
-        val = str(m.get("content", ""))
-        if val:
-            convs.append({"from": role, "value": val})
-    convs.append({"from": "gpt", "value": rec.completion_text})
-    return {
-        "id": rec.request_id,
-        "conversations": convs,
-    }
-
-
-def _to_speculators_messages(rec: TrafficRecord) -> dict[str, Any]:
-    """Convert TrafficRecord to OpenAI messages schema used by `vllm-project/Speculators`."""
-    msgs = [{"role": str(m.get("role", "user")), "content": str(m.get("content", ""))} for m in rec.messages]
-    msgs.append({"role": "assistant", "content": rec.completion_text})
-    return {
-        "id": rec.request_id,
-        "messages": msgs,
-    }
-
-
-def _write_jsonl_dicts(rows: list[dict[str, Any]], path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    return path
-
-
 def _make_executable(path: Path) -> None:
     st = os.stat(path)
     os.chmod(path, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -178,8 +149,7 @@ class CompileBuildResult:
     target_model: str
     generic_eagle3_baseline: str
     engine: str
-    backend: str
-    algorithm: str
+    adapt_mode: str
     gpu_key: str
     dtype: str
     num_speculative_tokens: int
@@ -199,30 +169,28 @@ def compile_traffic_draft(
     out_dir: Path,
     target_model: str,
     engine: str = "sglang",
-    backend: str = "specforge",
-    algorithm: str = "eagle3",
-    gpu_key: str = "h200",
-    dtype: str = "fp8",
+    adapt_mode: str = "lora",
+    gpu_key: str = "l40s",
+    dtype: str = "bf16",
     holdout_ratio: float = 0.20,
     seed: int = 42,
     epochs: int = 3,
     learning_rate: float = 1e-4,
     num_speculative_tokens: int = 5,
+    ttt_steps: int = 5,
+    lora_rank: int = 32,
+    kl_anchor_weight: float = 0.1,
     generic_draft_model: str | None = None,
-    scaling_sizes: tuple[int, ...] = (1000, 5000, 20000, 100000),
-    execute: bool = False,
+    scaling_sizes: tuple[int, ...] = (500, 1000, 2500, 5000),
     allow_oom_override: bool = False,
 ) -> CompileBuildResult:
-    """Build (and optionally execute) an EAGLE-3 / P-EAGLE traffic compilation workspace."""
+    """Build a leak-proof 80/20 split and native OnlineEAGLE3Adapter workspace."""
     eng = engine.lower().strip()
     if eng not in ("sglang", "vllm"):
         raise ValueError(f"Unsupported engine '{engine}'. Choose 'sglang' or 'vllm'.")
-    bk = backend.lower().strip()
-    if bk not in ("specforge", "speculators"):
-        raise ValueError(f"Unsupported backend '{backend}'. Choose 'specforge' or 'speculators'.")
-    alg = algorithm.lower().strip()
-    if alg not in ("eagle3", "p-eagle"):
-        raise ValueError(f"Unsupported algorithm '{algorithm}'. Choose 'eagle3' or 'p-eagle'.")
+    mode = adapt_mode.lower().strip()
+    if mode not in ("lora", "full_draft"):
+        raise ValueError(f"Unsupported adapt_mode '{adapt_mode}'. Choose 'lora' or 'full_draft'.")
 
     src_path = Path(traffic_jsonl)
     out = Path(out_dir)
@@ -249,12 +217,6 @@ def compile_traffic_draft(
     split.train_sha256 = _file_sha256(train_raw_path)
     split.holdout_sha256 = _file_sha256(holdout_raw_path)
 
-    # Export backend-specific training datasets
-    sf_rows = [_to_specforge_sharegpt(r) for r in train_recs]
-    sp_rows = [_to_speculators_messages(r) for r in train_recs]
-    sf_train_path = _write_jsonl_dicts(sf_rows, out / "train_specforge.jsonl")
-    sp_train_path = _write_jsonl_dicts(sp_rows, out / "train_speculators.jsonl")
-
     # Emit nested scaling-law slices inside train only (all share identical frozen holdout.jsonl)
     slices_dir = out / "slices"
     slices_dir.mkdir(exist_ok=True)
@@ -262,14 +224,12 @@ def compile_traffic_draft(
     for n in scaling_sizes:
         if n < len(train_recs):
             key = f"n_{n}"
-            _write_jsonl_dicts(sf_rows[:n], slices_dir / f"train_specforge_{key}.jsonl")
-            _write_jsonl_dicts(sp_rows[:n], slices_dir / f"train_speculators_{key}.jsonl")
+            write_traffic_jsonl(train_recs[:n], slices_dir / f"train_{key}.jsonl")
             emitted_slices[key] = n
-    # Always emit a full slice + a 50% slice for small smoke tests
+    # Always emit a 50% slice for small smoke tests
     if len(train_recs) >= 4 and not emitted_slices:
         half = len(train_recs) // 2
-        _write_jsonl_dicts(sf_rows[:half], slices_dir / f"train_specforge_n_{half}.jsonl")
-        _write_jsonl_dicts(sp_rows[:half], slices_dir / f"train_speculators_n_{half}.jsonl")
+        write_traffic_jsonl(train_recs[:half], slices_dir / f"train_n_{half}.jsonl")
         emitted_slices[f"n_{half}"] = half
     emitted_slices[f"n_{len(train_recs)}_all"] = len(train_recs)
     split.scaling_slices = emitted_slices
@@ -287,85 +247,45 @@ def compile_traffic_draft(
     q_target = shlex.quote(target_model)
     q_generic = shlex.quote(generic_ref)
     q_draft_dir = shlex.quote(str(draft_out_dir.resolve()))
-    q_sf_data = shlex.quote(str(sf_train_path.resolve()))
-    q_sp_data = shlex.quote(str(sp_train_path.resolve()))
+    q_train_data = shlex.quote(str(train_raw_path.resolve()))
     q_holdout = shlex.quote(str(holdout_raw_path.resolve()))
 
-    # Training scripts (SpecForge for SGLang, Speculators for vLLM)
-    specforge_script = out / "train_specforge.sh"
-    specforge_script.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        "# Generated by `gpudyno jit compile` (Apache-2.0)\n"
-        "# Requires: https://github.com/sgl-project/SpecForge installed on a CUDA GPU node\n"
-        f"TARGET_MODEL={q_target}\n"
-        f"TRAIN_DATA={q_sf_data}\n"
-        f"OUTPUT_DIR={q_draft_dir}\n"
-        f"EPOCHS=${{EPOCHS:-{epochs}}}\n"
-        f"LR=${{LR:-{learning_rate}}}\n"
-        "GPUS=${GPUS:-1}\n"
-        f"ALGORITHM=${{ALGORITHM:-{alg}}}\n"
-        "\n"
-        'echo "[gpudyno jit] Starting SpecForge ${ALGORITHM} compilation -> ${OUTPUT_DIR}"\n'
-        "torchrun --standalone --nproc_per_node=\"${GPUS}\" \\\n"
-        "  -m specforge.scripts.train_eagle3_online \\\n"
-        "  --target-model-path \"${TARGET_MODEL}\" \\\n"
-        "  --train-data-path \"${TRAIN_DATA}\" \\\n"
-        "  --output-dir \"${OUTPUT_DIR}\" \\\n"
-        "  --num-epochs \"${EPOCHS}\" \\\n"
-        "  --learning-rate \"${LR}\" \\\n"
-        "  --tp-size \"${GPUS}\"\n",
-        encoding="utf-8",
+    # Native gpudyno OnlineEAGLE3Adapter invocation (no unverified external shell wrappers)
+    adapt_cmd = (
+        f"gpudyno jit adapt --target-model {q_target} --base-draft {q_generic} "
+        f"--train-jsonl {q_train_data} --out-dir {q_draft_dir} "
+        f"--mode {shlex.quote(mode)} --ttt-steps {ttt_steps} "
+        f"--epochs {epochs} --lr {learning_rate} --kl-anchor {kl_anchor_weight}"
+        + (f" --lora-rank {lora_rank}" if mode == "lora" else "")
     )
-    _make_executable(specforge_script)
 
-    speculators_script = out / "train_speculators.sh"
-    speculators_script.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        "# Generated by `gpudyno jit compile` (Apache-2.0)\n"
-        "# Requires: https://github.com/vllm-project/speculators installed on a CUDA GPU node\n"
-        f"TARGET_MODEL={q_target}\n"
-        f"TRAIN_DATA={q_sp_data}\n"
-        f"OUTPUT_DIR={q_draft_dir}\n"
-        f"EPOCHS=${{EPOCHS:-{epochs}}}\n"
-        f"LR=${{LR:-{learning_rate}}}\n"
-        "\n"
-        'echo "[gpudyno jit] Starting vLLM Speculators EAGLE-3 compilation -> ${OUTPUT_DIR}"\n'
-        "speculators train eagle3 \\\n"
-        "  --verifier-name-or-path \"${TARGET_MODEL}\" \\\n"
-        "  --train-data-path \"${TRAIN_DATA}\" \\\n"
-        "  --output-dir \"${OUTPUT_DIR}\" \\\n"
-        "  --num-train-epochs \"${EPOCHS}\" \\\n"
-        "  --learning-rate \"${LR}\"\n",
-        encoding="utf-8",
-    )
-    _make_executable(speculators_script)
-
-    # 3-way apples-to-apples serving scripts (Stock vs Generic EAGLE-3 vs Traffic-Compiled EAGLE-3)
+    # Verified SGLang & vLLM 3-way apples-to-apples serving commands
     if eng == "sglang":
+        num_draft_tokens = num_speculative_tokens + 1
         serve_stock_cmd = (
             f"python3 -m sglang.launch_server --model-path {q_target} --port 30000 --host 0.0.0.0"
         )
         serve_generic_cmd = (
             f"python3 -m sglang.launch_server --model-path {q_target} "
             f"--speculative-algorithm EAGLE3 --speculative-draft-model-path {q_generic} "
-            f"--speculative-num-steps {num_speculative_tokens} --port 30001 --host 0.0.0.0"
+            f"--speculative-num-steps {num_speculative_tokens} "
+            f"--speculative-eagle-topk 1 --speculative-num-draft-tokens {num_draft_tokens} "
+            f"--port 30001 --host 0.0.0.0"
         )
         serve_compiled_cmd = (
             f"python3 -m sglang.launch_server --model-path {q_target} "
             f"--speculative-algorithm EAGLE3 --speculative-draft-model-path {q_draft_dir} "
-            f"--speculative-num-steps {num_speculative_tokens} --port 30002 --host 0.0.0.0"
+            f"--speculative-num-steps {num_speculative_tokens} "
+            f"--speculative-eagle-topk 1 --speculative-num-draft-tokens {num_draft_tokens} "
+            f"--port 30002 --host 0.0.0.0"
         )
     else:
-        parallel_flag = "true" if alg == "p-eagle" else "false"
         gen_cfg = shlex.quote(
             json.dumps(
                 {
                     "method": "eagle3",
                     "model": generic_ref,
                     "num_speculative_tokens": num_speculative_tokens,
-                    "parallel_drafting": alg == "p-eagle",
                 }
             )
         )
@@ -375,7 +295,6 @@ def compile_traffic_draft(
                     "method": "eagle3",
                     "model": str(draft_out_dir.resolve()),
                     "num_speculative_tokens": num_speculative_tokens,
-                    "parallel_drafting": alg == "p-eagle",
                 }
             )
         )
@@ -386,7 +305,6 @@ def compile_traffic_draft(
         serve_compiled_cmd = (
             f"vllm serve {q_target} --speculative-config {comp_cfg} --port 30002 --host 0.0.0.0"
         )
-        _ = parallel_flag
 
     for fname, cmd_str in (
         ("serve_stock.sh", serve_stock_cmd),
@@ -414,8 +332,6 @@ def compile_traffic_draft(
     ]
 
     status = "WORKSPACE_READY"
-    execution_info: dict[str, Any] | None = None
-
     if not analysis.draft_fits_vram and not allow_oom_override:
         status = "VRAM_OOM"
         notes.append(
@@ -423,24 +339,6 @@ def compile_traffic_draft(
             f"{analysis.eagle3_draft_gb:.1f} GB draft exceeds 1x {gpu_key.upper()} ({analysis.gpu_vram_gb:.0f} GB). "
             "Pass --allow-oom-override for multi-GPU TP runs."
         )
-    elif execute:
-        chosen_script = specforge_script if bk == "specforge" else speculators_script
-        required_bin = "torchrun" if bk == "specforge" else "speculators"
-        if not shutil.which(required_bin):
-            status = "EXECUTED_FAILED"
-            execution_info = {
-                "ran": False,
-                "error": f"Required binary `{required_bin}` not found on PATH. Run {chosen_script} on your GPU node.",
-            }
-        else:
-            proc = subprocess.run([str(chosen_script)], capture_output=True, text=True)
-            status = "EXECUTED_OK" if proc.returncode == 0 else "EXECUTED_FAILED"
-            execution_info = {
-                "ran": True,
-                "returncode": proc.returncode,
-                "stdout_tail": proc.stdout[-2000:],
-                "stderr_tail": proc.stderr[-2000:],
-            }
 
     res = CompileBuildResult(
         status=status,
@@ -448,8 +346,7 @@ def compile_traffic_draft(
         target_model=target_model,
         generic_eagle3_baseline=generic_ref,
         engine=eng,
-        backend=bk,
-        algorithm=alg,
+        adapt_mode=mode,
         gpu_key=gpu_key.lower(),
         dtype=dtype.lower(),
         num_speculative_tokens=num_speculative_tokens,
@@ -458,21 +355,18 @@ def compile_traffic_draft(
         files={
             "train_raw": str(train_raw_path.resolve()),
             "holdout_raw": str(holdout_raw_path.resolve()),
-            "train_specforge": str(sf_train_path.resolve()),
-            "train_speculators": str(sp_train_path.resolve()),
             "split_manifest": str(split_path.resolve()),
-            "train_specforge_script": str(specforge_script.resolve()),
-            "train_speculators_script": str(speculators_script.resolve()),
+            "compiled_draft_dir": str(draft_out_dir.resolve()),
             "verify_script": str(verify_script.resolve()),
         },
         commands={
-            "train": str((specforge_script if bk == "specforge" else speculators_script).resolve()),
+            "adapt": adapt_cmd,
             "serve_stock": serve_stock_cmd,
             "serve_generic_eagle3": serve_generic_cmd,
             "serve_jit_compiled": serve_compiled_cmd,
             "verify_3way": verify_cmd,
         },
-        execution=execution_info,
+        execution=None,
         notes=notes,
     )
     (out / "compile_manifest.json").write_text(json.dumps(res.to_dict(), indent=2), encoding="utf-8")

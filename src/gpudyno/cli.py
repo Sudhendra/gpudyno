@@ -1279,7 +1279,7 @@ def cmd_jit_analyze(
     dtype: str = typer.Option("fp8", "--dtype", help="Target model dtype (bf16, fp8, nvfp4)"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Analyze captured traffic for JIT EAGLE-3 predictability, VRAM fit, and modeled lossless speedup."""
+    """Analyze captured traffic for measured predictability, decode regime, and deterministic VRAM fit."""
     rep = analyze_traffic_jsonl(trace, target_model=model, gpu_key=gpu, dtype=dtype)
     if json_out:
         typer.echo(json.dumps(rep.to_dict(), indent=2))
@@ -1307,11 +1307,6 @@ def cmd_jit_analyze(
         f"  vram         target={rep.target_weights_gb:.1f}GB + eagle3_draft={rep.eagle3_draft_gb:.1f}GB "
         f"/ {rep.gpu_vram_gb:.0f}GB ({vram_flag})"
     )
-    console.print(
-        f"  modeled_jit  breakeven_tau={rep.breakeven_accept_len:.2f}  "
-        f"generic_tau~{rep.projected_generic_accept_len:.2f} -> compiled_tau~{rep.projected_compiled_accept_len:.2f}  "
-        f"est_speedup={rep.projected_lossless_speedup_range[0]:.2f}x..{rep.projected_lossless_speedup_range[1]:.2f}x"
-    )
     for rec in rep.recommendations:
         console.print(f"  [dim]-[/dim] {rec}")
 
@@ -1319,38 +1314,40 @@ def cmd_jit_analyze(
 @jit_app.command("compile")
 def cmd_jit_compile(
     trace: Path = typer.Argument(..., exists=True, help="Captured traffic JSONL file"),
-    target_model: str = typer.Option(..., "--target-model", "-m", help="Target HF model ID (e.g. meta-llama/Llama-3.3-70B-Instruct)"),
+    target_model: str = typer.Option(..., "--target-model", "-m", help="Target HF model ID (e.g. Qwen/Qwen3-8B)"),
     out_dir: Path = typer.Option(Path("jit_build"), "--out-dir", "-o", help="Output directory for split, scripts, and draft weights"),
     engine: str = typer.Option("sglang", "--engine", help="Serving engine: sglang or vllm"),
-    backend: str = typer.Option("specforge", "--backend", help="Training backend: specforge (SGLang) or speculators (vLLM)"),
-    algorithm: str = typer.Option("eagle3", "--algorithm", help="Speculative algorithm: eagle3 or p-eagle"),
-    gpu: str = typer.Option("h200", "--gpu", help="Target GPU SKU"),
-    dtype: str = typer.Option("fp8", "--dtype", help="Target weight dtype"),
+    adapt_mode: str = typer.Option("lora", "--adapt-mode", help="Online adaptation mode: lora or full_draft"),
+    gpu: str = typer.Option("l40s", "--gpu", help="Target GPU SKU"),
+    dtype: str = typer.Option("bf16", "--dtype", help="Target weight dtype"),
     holdout_ratio: float = typer.Option(0.20, "--holdout-ratio", help="Leak-proof holdout fraction (0.05..0.50)"),
     epochs: int = typer.Option(3, "--epochs"),
     lr: float = typer.Option(1e-4, "--lr"),
     steps: int = typer.Option(5, "--spec-steps", help="Number of speculative draft steps K"),
+    ttt_steps: int = typer.Option(5, "--ttt-steps", help="Unrolled TTT training steps T"),
+    lora_rank: int = typer.Option(32, "--lora-rank", help="LoRA rank when adapt_mode=lora"),
+    kl_anchor: float = typer.Option(0.1, "--kl-anchor", help="Base-drafter KL anti-forgetting anchor weight"),
     generic_draft: Optional[str] = typer.Option(None, "--generic-draft", help="Optional generic EAGLE-3 HF checkpoint for 3-way eval"),
-    execute: bool = typer.Option(False, "--execute", help="Execute training script immediately on this GPU node (default: build workspace only)"),
     allow_oom_override: bool = typer.Option(False, "--allow-oom-override", help="Allow multi-GPU builds that exceed 1-GPU VRAM"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Build a leak-proof 80/20 split, scaling-law slices, and EAGLE-3 draft compilation workspace."""
+    """Build a leak-proof 80/20 split, scaling-law slices, and native OnlineEAGLE3Adapter workspace."""
     res = compile_traffic_draft(
         traffic_jsonl=trace,
         out_dir=out_dir,
         target_model=target_model,
         engine=engine,
-        backend=backend,
-        algorithm=algorithm,
+        adapt_mode=adapt_mode,
         gpu_key=gpu,
         dtype=dtype,
         holdout_ratio=holdout_ratio,
         epochs=epochs,
         learning_rate=lr,
         num_speculative_tokens=steps,
+        ttt_steps=ttt_steps,
+        lora_rank=lora_rank,
+        kl_anchor_weight=kl_anchor,
         generic_draft_model=generic_draft,
-        execute=execute,
         allow_oom_override=allow_oom_override,
     )
     if json_out:
@@ -1364,19 +1361,92 @@ def cmd_jit_compile(
     console.print(f"[bold]gpudyno jit compile[/bold]  [{scol}]{res.status}[/{scol}]  [dim]({res.out_dir})[/dim]")
     console.print(
         f"  target       {res.target_model} ({res.dtype.upper()} on {res.gpu_key.upper()})  "
-        f"engine={res.engine}  backend={res.backend}  alg={res.algorithm}"
+        f"engine={res.engine}  mode={res.adapt_mode}"
     )
     console.print(
         f"  split        train={sm['train_count']} ({sm['train_groups']} groups)  "
         f"holdout={sm['holdout_count']} ({sm['holdout_groups']} groups)  overlap={sm['group_overlap_count']}  "
         f"holdout_sha256={sm['holdout_sha256'][:16]}..."
     )
-    console.print(f"  train_cmd    {res.commands['train']}")
+    console.print(f"  adapt_cmd    {res.commands['adapt']}")
     console.print(f"  verify_cmd   {res.files['verify_script']}")
     for n in res.notes:
         console.print(f"  [dim]-[/dim] {n}")
     if res.status in ("VRAM_OOM", "EXECUTED_FAILED"):
         raise typer.Exit(1)
+
+
+@jit_app.command("adapt")
+def cmd_jit_adapt(
+    target_model: str = typer.Option(..., "--target-model", "-m", help="Frozen target HF model ID or local path"),
+    base_draft: str = typer.Option(..., "--base-draft", "-b", help="Base pre-trained EAGLE-3 HF repo ID or local path"),
+    train_jsonl: Path = typer.Option(..., "--train-jsonl", "-t", exists=True, help="Leak-proof train.jsonl from `gpudyno jit compile`"),
+    out_dir: Path = typer.Option(Path("compiled_draft"), "--out-dir", "-o", help="Output directory for merged native safetensors checkpoint"),
+    replay_jsonl: Optional[Path] = typer.Option(None, "--replay-jsonl", exists=True, help="Optional general-chat replay JSONL for anti-forgetting"),
+    mode: str = typer.Option("lora", "--mode", help="Adaptation mode: lora or full_draft"),
+    lora_rank: int = typer.Option(32, "--lora-rank"),
+    lora_alpha: float = typer.Option(64.0, "--lora-alpha"),
+    lora_lm_head: bool = typer.Option(False, "--lora-lm-head", help="Also inject LoRA into draft lm_head"),
+    ttt_steps: int = typer.Option(5, "--ttt-steps", help="Unrolled TTT training steps T"),
+    depth_decay: float = typer.Option(0.8, "--depth-decay", help="Geometric decay weight per TTT depth"),
+    kl_anchor: float = typer.Option(0.1, "--kl-anchor", help="Base-drafter KL anti-forgetting anchor weight"),
+    epochs: int = typer.Option(3, "--epochs"),
+    lr: float = typer.Option(1e-4, "--lr"),
+    batch_size: int = typer.Option(2, "--batch-size"),
+    grad_accum: int = typer.Option(4, "--grad-accum"),
+    max_seq_len: int = typer.Option(2048, "--max-seq-len"),
+    max_samples: Optional[int] = typer.Option(None, "--max-samples", help="Optional cap on training samples for fast smoke tests"),
+    cache_features: Optional[Path] = typer.Option(None, "--cache-features", help="Directory to cache extracted target hidden states for fast sweeps"),
+    dtype: str = typer.Option("bfloat16", "--dtype"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Run native PyTorch/CUDA `OnlineEAGLE3Adapter` TTT KL adaptation and export zero-overhead safetensors."""
+    from .jit.online_trainer import OnlineAdaptConfig, run_online_eagle3_adaptation
+
+    cfg = OnlineAdaptConfig(
+        adapt_mode=mode,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        lora_include_lm_head=lora_lm_head,
+        ttt_steps=ttt_steps,
+        depth_decay=depth_decay,
+        kl_anchor_weight=kl_anchor,
+        epochs=epochs,
+        learning_rate=lr,
+        batch_size=batch_size,
+        grad_accum_steps=grad_accum,
+        max_seq_len=max_seq_len,
+        cache_features_dir=str(cache_features) if cache_features is not None else None,
+    )
+    rep = run_online_eagle3_adaptation(
+        target_model_path=target_model,
+        base_draft_path=base_draft,
+        train_jsonl=train_jsonl,
+        out_dir=out_dir,
+        config=cfg,
+        replay_jsonl=replay_jsonl,
+        max_samples=max_samples,
+        dtype=dtype,
+    )
+    if json_out:
+        typer.echo(json.dumps(rep.to_dict(), indent=2))
+        return
+    vc = rep.vocab_coverage
+    last_ep = rep.epoch_metrics[-1] if rep.epoch_metrics else {}
+    console.print(f"[bold]gpudyno jit adapt[/bold]  [green]{rep.status}[/green]  [dim]({out_dir.resolve()})[/dim]")
+    console.print(
+        f"  params       trainable={rep.trainable_params:,} / {rep.total_params:,}  "
+        f"mode={rep.adapt_mode}  wall={rep.total_wall_s:.1f}s"
+    )
+    console.print(
+        f"  t2d_vocab    coverage={vc['t2d_token_coverage']*100:.2f}%  "
+        f"oov_rate={vc['oov_token_rate']*100:.2f}%  prob_mass={vc['mean_retained_prob_mass']*100:.2f}%"
+    )
+    if last_ep:
+        console.print(
+            f"  final_epoch  ttt_kl={last_ep['mean_ttt_kl']:.4f}  anchor_kl={last_ep['mean_anchor_kl']:.4f}  "
+            f"depth_acc={[round(a, 3) for a in last_ep['depth_top1_acc']]}  accept_proxy={last_ep['expected_accept_len_proxy']:.2f}"
+        )
 
 
 @jit_app.command("verify")

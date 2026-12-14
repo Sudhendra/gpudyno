@@ -2,9 +2,10 @@
 
 Core flow:
   1. `gpudyno jit proxy`   -> captures live OpenAI-compatible traffic into TrafficRecord JSONL
-  2. `gpudyno jit analyze` -> computes TrafficAnalysis (predictability, VRAM fit, breakeven tau)
-  3. `gpudyno jit compile` -> creates leak-proof 80/20 SplitManifest + EAGLE-3 SpecForge/Speculators build
-  4. `gpudyno jit verify`  -> runs interleaved lossless parity + hardware-normalized dyno verification
+  2. `gpudyno jit analyze` -> computes TrafficAnalysis (measured traffic stats + deterministic VRAM fit)
+  3. `gpudyno jit compile` -> creates leak-proof 80/20 SplitManifest + native OnlineEAGLE3Adapter workspace
+  4. `gpudyno jit adapt`   -> runs OnlineEAGLE3Adapter TTT KL online adaptation and native safetensors export
+  5. `gpudyno jit verify`  -> runs interleaved lossless parity + hardware-normalized dyno verification
 """
 
 from __future__ import annotations
@@ -113,11 +114,7 @@ class TrafficAnalysis:
     eagle3_draft_gb: float
     gpu_vram_gb: float
     draft_fits_vram: bool
-    breakeven_accept_len: float
-    projected_generic_accept_len: float
-    projected_compiled_accept_len: float
-    projected_lossless_speedup_range: list[float]  # [low_x, high_x] strictly MODELED
-    evidence_level: str = "MODELED_FROM_TRAFFIC_STATS"
+    evidence_level: str = "MEASURED_TRAFFIC_STATS_ONLY"
     jit_readiness: str = "READY"  # "READY" | "NEED_MORE_SAMPLES" | "LOW_GAIN_EXPECTED" | "VRAM_OOM"
     recommendations: list[str] = field(default_factory=list)
 
