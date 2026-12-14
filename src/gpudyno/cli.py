@@ -414,10 +414,14 @@ def cmd_diff(
     if rep.verdict == "ABSTAIN":
         console.print(
             f"  verdict      [yellow]ABSTAIN[/yellow] (delta {rep.symmetric_diff_pct:.1f}% is inside "
-            f"{rep.noise_floor_pct:.0f}% H200 hardware noise; run paired A/B on real GPU."
+            f"{rep.noise_floor_pct:.0f}% {gpu.upper()} hardware noise; run paired A/B on real GPU)."
+        )
+    elif rep.verdict == "STATIC_ESTIMATE_ONLY":
+        console.print(
+            "  verdict      [yellow]STATIC_ESTIMATE_ONLY[/yellow] (AST fallback only; runtime execution did not occur)."
         )
     elif rep.verdict == "OOM_REGRESSION":
-        console.print("  verdict      [red]OOM_REGRESSION[/red] (candidate exceeds H200 VRAM ceiling).")
+        console.print(f"  verdict      [red]OOM_REGRESSION[/red] (candidate exceeds {gpu.upper()} VRAM ceiling).")
     else:
         console.print(
             f"  verdict      [green]{rep.verdict}[/green] ({rep.symmetric_diff_pct:.1f}% predicted delta; safe to prune slower candidate offline)."

@@ -33,7 +33,7 @@ Renting an H200 SXM node just to find a shape mismatch, an OOM, an unfused eleme
 
 | Command | What it does |
 | :--- | :--- |
-| `gpudyno dryrun model.py [--shape 4,512,4096]` | Traces unmodified PyTorch scripts on CPU via `FakeTensorMode` (with or without `get_inputs()`). Catches shape/dtype crashes, estimates peak VRAM and OOM risk, predicts latency with a 95% CI, and flags unfused chains. |
+| `gpudyno dryrun model.py [--shape 4,512,4096]` | Traces unmodified PyTorch scripts on CPU via `FakeTensorMode` (with or without `get_inputs()`). Catches shape/dtype crashes, estimates peak VRAM and OOM risk, predicts latency with an estimated uncertainty band, and flags unfused chains. |
 | `gpudyno wrap -- python train.py` | Zero-edit drop-in wrapper: intercepts any unmodified PyTorch command into `FakeTensorMode` on CPU and reports VRAM, step latency, SOL%, and runtime errors before touching a GPU. |
 | `gpudyno sol model.py` | Reports `% of Speed-of-Light` headroom, recoverable microseconds, fusion wins, and a `stop_optimizing` flag so developers and coding agents know when to stop tuning. |
 | `gpudyno diff a.py b.py` | Compares two variants on CPU using a 6% hardware noise floor (deltas inside jitter return `ABSTAIN`), checks VRAM/OOM regressions, estimates monthly fleet cost impact, and renders a GitHub PR comment. |
@@ -51,8 +51,8 @@ Renting an H200 SXM node just to find a shape mismatch, an OOM, an unfused eleme
 Requires Python 3.11+. No CUDA toolkit or local GPU needed.
 
 ```bash
-# Run without cloning
-uvx gpudyno dryrun model.py
+# Run without cloning (include CPU torch for full FakeTensor tracing)
+uvx --with torch gpudyno dryrun model.py
 
 # Or install with CPU-only PyTorch for FakeTensor tracing
 pip install --index-url https://download.pytorch.org/whl/cpu torch
@@ -95,7 +95,7 @@ sample_unfused_block.py  priority=HIGH  (NVIDIA H200 SXM (141GB HBM3e) | pytorch
 
 ## Bare-Metal Validation Across 5 NVIDIA GPUs
 
-Every supported GPU SKU (`H200`, `H100`, `A100`, `L40S`, `B200`) ships with a signed bare-metal RunPod receipt in `data/real_<sku>_runpod.json` (12-13 workloads each, including 2 held-out Llama-3 8B Transformer blocks never used during calibration):
+Every supported GPU SKU (`H200`, `H100`, `A100`, `L40S`, `B200`) ships with a SHA-256 integrity-checked bare-metal RunPod receipt in `data/real_<sku>_runpod.json` (12-13 workloads each, including 2 held-out Llama-3 8B Transformer blocks never used during calibration):
 
 | GPU SKU | Status | Overall MAPE | Median APE | Kendall tau | Held-out Llama-3 8B Fused | Held-out Llama-3 8B Unfused | Certifier (60s soak) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -162,7 +162,7 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
-      - uses: Sudhendra/gpudyno@v0.4.0
+      - uses: Sudhendra/gpudyno@v0.4.1
         with:
           target-file: models/transformer_block.py
           dtype: bf16

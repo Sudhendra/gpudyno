@@ -9,4 +9,5 @@ build/
 output/
 *.db
 *.sqlite3
+documents/
 .DS_Store
