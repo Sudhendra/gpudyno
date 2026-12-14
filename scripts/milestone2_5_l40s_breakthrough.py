@@ -185,6 +185,17 @@ def _measure_holdout_oov_rate(
     }
 
 
+def _detect_gpu_sku_and_rate() -> tuple[str, float]:
+    name = torch.cuda.get_device_name(0).lower() if torch.cuda.is_available() else ""
+    if "a100" in name:
+        return "a100", 2.19
+    if "h200" in name:
+        return "h200", 4.99
+    if "h100" in name:
+        return "h100", 4.29
+    return "l40s", 1.09
+
+
 def _eval_arm(
     *,
     arm_key: str,
@@ -198,6 +209,7 @@ def _eval_arm(
     logs_dir: Path,
     cache_dir: Path,
     hw_grade: str | None,
+    hourly_rate_usd: float = 1.09,
     deterministic: bool = False,
     request_logprobs: bool = False,
 ) -> tuple[list[SingleRequestResult], dict[str, Any], Any]:
@@ -206,7 +218,7 @@ def _eval_arm(
         cached = json.loads(cache_p.read_text(encoding="utf-8"))
         results = [SingleRequestResult(**r) for r in cached["results"]]
         delta = cached["delta"]
-        arm = _summarize_arm(arm_key, cached["url"], results, delta, 1.09, 1.0, hw_grade)
+        arm = _summarize_arm(arm_key, cached["url"], results, delta, hourly_rate_usd, 1.0, hw_grade)
         print(
             f"[eval][{suite_name}][{arm_key} K={spec_steps}] CACHED tok/s={arm.mean_tok_s:.2f} "
             f"p50_tpot={arm.p50_tpot_ms:.2f}ms tau={arm.mean_accept_length}",
@@ -255,7 +267,7 @@ def _eval_arm(
                 )
         m1 = scrape_endpoint_metrics(url)
         delta = extract_spec_metrics_delta(m0, m1)
-        arm = _summarize_arm(arm_key, url, results, delta, 1.09, 1.0, hw_grade)
+        arm = _summarize_arm(arm_key, url, results, delta, hourly_rate_usd, 1.0, hw_grade)
         cache_p.parent.mkdir(parents=True, exist_ok=True)
         cache_p.write_text(
             json.dumps({"url": url, "delta": delta, "results": [r.__dict__ for r in results]}, indent=2),
@@ -308,8 +320,9 @@ def main() -> None:
     receipts_dir.mkdir(exist_ok=True)
 
     # Stage 0: 10s Hardware micro-probe + download models
+    gpu_key, hourly_rate_usd = _detect_gpu_sku_and_rate()
     hw_grade, hw_ratio, hw_cert = _run_hw_micro_probe(work)
-    print(f"[stage 0] hw_grade={hw_grade} hw_ratio={hw_ratio}", flush=True)
+    print(f"[stage 0] gpu_key={gpu_key} rate=${hourly_rate_usd}/hr hw_grade={hw_grade} hw_ratio={hw_ratio}", flush=True)
 
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
@@ -378,7 +391,7 @@ def main() -> None:
             target_model=args.target_model,
             engine="sglang",
             adapt_mode="full_draft",
-            gpu_key="l40s",
+            gpu_key=gpu_key,
             dtype="bf16",
             holdout_ratio=0.20,
             epochs=args.epochs,
@@ -597,6 +610,7 @@ def main() -> None:
                     logs_dir=logs_dir,
                     cache_dir=eval_cache,
                     hw_grade=hw_grade,
+                    hourly_rate_usd=hourly_rate_usd,
                     deterministic=use_det,
                     request_logprobs=True,
                 )
@@ -612,6 +626,7 @@ def main() -> None:
                     logs_dir=logs_dir,
                     cache_dir=eval_cache,
                     hw_grade=hw_grade,
+                    hourly_rate_usd=hourly_rate_usd,
                     deterministic=use_det,
                     request_logprobs=True,
                 )
@@ -627,6 +642,7 @@ def main() -> None:
                     logs_dir=logs_dir,
                     cache_dir=eval_cache,
                     hw_grade=hw_grade,
+                    hourly_rate_usd=hourly_rate_usd,
                     deterministic=use_det,
                     request_logprobs=True,
                 )
@@ -675,6 +691,7 @@ def main() -> None:
                 logs_dir=logs_dir,
                 cache_dir=eval_cache,
                 hw_grade=hw_grade,
+                hourly_rate_usd=hourly_rate_usd,
             )
             base_results[bkey][sname] = (res, arm)
 
@@ -700,6 +717,7 @@ def main() -> None:
                 logs_dir=logs_dir,
                 cache_dir=eval_cache,
                 hw_grade=hw_grade,
+                hourly_rate_usd=hourly_rate_usd,
             )
             b1_ood_arm = base_results["b1_generic_k5"]["ood_general"][1]
             alp_ood_arm = base_results["b1_alpaca_aligned_k5"]["ood_general"][1]
@@ -726,6 +744,7 @@ def main() -> None:
                     logs_dir=logs_dir,
                     cache_dir=eval_cache,
                     hw_grade=hw_grade,
+                    hourly_rate_usd=hourly_rate_usd,
                 )
                 b0_res, b0_arm = base_results["stock"][dom]
                 b1_key = f"b1_generic_k{k_val}"
@@ -751,8 +770,8 @@ def main() -> None:
                             f"JIT vs B1(K={k_val}): {sp_b1['median_speedup_x']:.3f}x (+{((j_arm.mean_tok_s/max(b1_arm.mean_tok_s,1e-6))-1)*100:.1f}% tok/s)",
                             f"JIT vs B1_alpaca_aligned(K=5): {sp_alp['median_speedup_x']:.3f}x (+{((j_arm.mean_tok_s/max(alp_arm.mean_tok_s,1e-6))-1)*100:.1f}% pure domain tok/s)",
                         ],
-                        "gpu_key": "l40s",
-                        "hourly_rate_usd": 1.09,
+                        "gpu_key": gpu_key,
+                        "hourly_rate_usd": hourly_rate_usd,
                         "holdout": {
                             "path": str(h_path),
                             "sha256": _file_sha256(h_path),
@@ -816,14 +835,16 @@ def main() -> None:
                 print(f"[M2.5][{run_key} K={k_val}] {json.dumps(row)}", flush=True)
 
     total_wall_s = round(time.perf_counter() - t_start, 2)
-    est_usd = round((total_wall_s / 3600.0) * 1.09, 4)
+    est_usd = round((total_wall_s / 3600.0) * hourly_rate_usd, 4)
     summary = {
-        "milestone": "milestone_2_5_l40s_breakthrough",
+        "milestone": "milestone_2_5_breakthrough",
         "created_utc": utc_now_iso(),
+        "gpu_key": gpu_key,
+        "hourly_rate_usd": hourly_rate_usd,
         "hw_grade": hw_grade,
         "hw_cert": hw_cert,
         "total_wall_s": total_wall_s,
-        "estimated_l40s_usd": est_usd,
+        "estimated_gpu_usd": est_usd,
         "holdout_oov_audit": holdout_oov_audit,
         "deterministic_parity_audit": det_parity_report,
         "baselines_ood_mtbench": {

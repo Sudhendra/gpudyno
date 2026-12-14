@@ -16,13 +16,25 @@ from .compiler import (
     generate_synthetic_domain_trace,
     split_traffic_leak_proof,
 )
+from .policy import (
+    ConcurrencyPoint,
+    measure_concurrency_point,
+    summarize_concurrency_crossover,
+)
 from .proxy import (
     JITProxyState,
+    UpstreamEndpoint,
     analyze_traffic_jsonl,
     analyze_traffic_records,
     create_jit_proxy_server,
+    probe_upstream_health,
     redact_messages,
     redact_text,
+)
+from .swapper import (
+    BlueGreenSwapReceipt,
+    swap_state_direct,
+    trigger_proxy_swap,
 )
 from .schema import (
     ArmMetrics,
@@ -49,13 +61,16 @@ from .verifier import (
 
 __all__ = [
     "ArmMetrics",
+    "BlueGreenSwapReceipt",
     "CompileBuildResult",
+    "ConcurrencyPoint",
     "GENERIC_EAGLE3_BASELINES",
     "JITProxyState",
     "LosslessParityReport",
     "SplitManifest",
     "TrafficAnalysis",
     "TrafficRecord",
+    "UpstreamEndpoint",
     "analyze_traffic_jsonl",
     "analyze_traffic_records",
     "attach_integrity",
@@ -68,10 +83,15 @@ __all__ = [
     "generate_ed25519_keypair",
     "generate_synthetic_domain_trace",
     "load_traffic_jsonl",
+    "measure_concurrency_point",
+    "probe_upstream_health",
     "redact_messages",
     "redact_text",
     "render_dyno_markdown",
     "split_traffic_leak_proof",
+    "summarize_concurrency_crossover",
+    "swap_state_direct",
+    "trigger_proxy_swap",
     "verify_jit_endpoints",
     "verify_receipt_integrity",
     "write_traffic_jsonl",

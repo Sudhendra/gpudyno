@@ -1006,14 +1006,33 @@ def run_online_eagle3_adaptation(
                     vocab_remap_dict = cached.get("vocab_remap_report")
 
     if samples is None or embed_tokens is None:
+        from transformers import AutoConfig
+
         tokenizer = AutoTokenizer.from_pretrained(target_model_path, trust_remote_code=True)
-        target_model = AutoModelForCausalLM.from_pretrained(
-            target_model_path,
-            dtype=torch_dtype,
-            trust_remote_code=True,
-        ).to(dev)
+        t_cfg = AutoConfig.from_pretrained(target_model_path, trust_remote_code=True)
+        if getattr(t_cfg, "quantization_config", None) is not None and dev.type == "cuda":
+            target_model = AutoModelForCausalLM.from_pretrained(
+                target_model_path,
+                dtype="auto",
+                device_map={"": dev},
+                trust_remote_code=True,
+            )
+        else:
+            target_model = AutoModelForCausalLM.from_pretrained(
+                target_model_path,
+                dtype=torch_dtype,
+                trust_remote_code=True,
+            ).to(dev)
         target_model.eval()
-        embed_tokens = copy.deepcopy(target_model.get_input_embeddings()).to(dev)
+        if draft_model.embed_tokens is not None:
+            # Draft models with hidden_size != target_hidden_size (e.g. EAGLE3-LLaMA3.3-70B: 6144 vs 8192)
+            # carry their own embed_tokens matching draft hidden_size; never substitute target embeddings.
+            embed_tokens = nn.Embedding.from_pretrained(
+                draft_model.embed_tokens.weight.detach().clone().to(device=dev, dtype=torch_dtype),
+                freeze=True,
+            )
+        else:
+            embed_tokens = copy.deepcopy(target_model.get_input_embeddings()).to(dev)
 
         train_recs = load_traffic_jsonl(train_p)
         if max_samples is not None:

@@ -19,8 +19,10 @@ import re
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -333,8 +335,51 @@ def analyze_traffic_jsonl(
     )
 
 
+@dataclass(frozen=True)
+class UpstreamEndpoint:
+    """Immutable snapshot of an active proxy upstream target."""
+
+    url: str
+    scheme: str
+    host: str
+    port: int
+    base_path: str
+    label: str = "blue"
+    generation: int = 0
+
+
+def parse_upstream_endpoint(upstream_url: str, *, label: str = "blue", generation: int = 0) -> UpstreamEndpoint:
+    parsed = urllib.parse.urlparse(upstream_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid upstream URL: {upstream_url!r}")
+    return UpstreamEndpoint(
+        url=upstream_url.rstrip("/"),
+        scheme=parsed.scheme,
+        host=parsed.hostname,
+        port=parsed.port or (443 if parsed.scheme == "https" else 80),
+        base_path=parsed.path.rstrip("/"),
+        label=label,
+        generation=generation,
+    )
+
+
+def probe_upstream_health(upstream_url: str, timeout_s: float = 5.0) -> tuple[bool, int, str]:
+    """Verify an upstream server responds 200 on `/health` or `/v1/models` before hot-swapping."""
+    base = upstream_url.rstrip("/")
+    last_err = ""
+    for suffix in ("/health", "/v1/models"):
+        try:
+            req = urllib.request.Request(f"{base}{suffix}", method="GET")
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if 200 <= resp.status < 300:
+                    return True, int(resp.status), suffix
+        except Exception as exc:
+            last_err = f"{suffix}: {exc}"
+    return False, 0, last_err
+
+
 class JITProxyState:
-    """Thread-safe live proxy capture & stats coordinator."""
+    """Thread-safe live proxy capture, stats, and zero-downtime blue/green swap coordinator."""
 
     def __init__(
         self,
@@ -344,23 +389,112 @@ class JITProxyState:
         target_model: str | None = None,
         gpu_key: str = "h200",
         dtype: str = "fp8",
+        upstream_label: str = "blue",
     ) -> None:
-        parsed = urllib.parse.urlparse(upstream_url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"Invalid upstream URL: {upstream_url!r}")
-        self.upstream_url = upstream_url.rstrip("/")
-        self.upstream_scheme = parsed.scheme
-        self.upstream_host = parsed.hostname
-        self.upstream_port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        self.upstream_base_path = parsed.path.rstrip("/")
+        ep = parse_upstream_endpoint(upstream_url, label=upstream_label, generation=0)
+        self._upstream = ep
         self.output_jsonl = Path(output_jsonl)
         self.redact = redact
         self.target_model = target_model
         self.gpu_key = gpu_key
         self.dtype = dtype
         self._lock = threading.Lock()
+        self._drain_cond = threading.Condition(self._lock)
+        self._inflight_by_url: Counter[str] = Counter()
         self.records: list[TrafficRecord] = []
+        self.swap_history: list[dict[str, Any]] = []
         self.started_utc = utc_now_iso()
+
+    @property
+    def upstream_url(self) -> str:
+        with self._lock:
+            return self._upstream.url
+
+    @property
+    def upstream_scheme(self) -> str:
+        with self._lock:
+            return self._upstream.scheme
+
+    @property
+    def upstream_host(self) -> str:
+        with self._lock:
+            return self._upstream.host
+
+    @property
+    def upstream_port(self) -> int:
+        with self._lock:
+            return self._upstream.port
+
+    @property
+    def upstream_base_path(self) -> str:
+        with self._lock:
+            return self._upstream.base_path
+
+    def acquire_upstream(self) -> UpstreamEndpoint:
+        with self._lock:
+            ep = self._upstream
+            self._inflight_by_url[ep.url] += 1
+            return ep
+
+    def release_upstream(self, ep: UpstreamEndpoint) -> None:
+        with self._drain_cond:
+            if self._inflight_by_url[ep.url] > 0:
+                self._inflight_by_url[ep.url] -= 1
+            if self._inflight_by_url[ep.url] <= 0:
+                self._inflight_by_url.pop(ep.url, None)
+            self._drain_cond.notify_all()
+
+    def swap_upstream(
+        self,
+        new_upstream_url: str,
+        *,
+        label: str = "green",
+        health_check: bool = True,
+        health_timeout_s: float = 5.0,
+        drain_timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
+        """Atomically flip new requests to `new_upstream_url` and drain in-flight requests on old upstream."""
+        # Validate URL and optional health check BEFORE mutating active pointer
+        probe_ep = parse_upstream_endpoint(new_upstream_url, label=label, generation=0)
+        health_detail = "skipped"
+        if health_check:
+            ok, status_code, detail = probe_upstream_health(probe_ep.url, timeout_s=health_timeout_s)
+            if not ok:
+                raise RuntimeError(f"Green upstream health check failed for {probe_ep.url}: {detail}")
+            health_detail = f"HTTP {status_code} ({detail})"
+
+        t_swap = time.perf_counter()
+        with self._drain_cond:
+            old_ep = self._upstream
+            new_gen = old_ep.generation + 1
+            new_ep = parse_upstream_endpoint(probe_ep.url, label=label, generation=new_gen)
+            self._upstream = new_ep
+            inflight_at_swap = int(self._inflight_by_url.get(old_ep.url, 0))
+
+            deadline = time.perf_counter() + max(0.0, float(drain_timeout_s))
+            while self._inflight_by_url.get(old_ep.url, 0) > 0:
+                rem = deadline - time.perf_counter()
+                if rem <= 0.0:
+                    break
+                self._drain_cond.wait(timeout=min(0.1, rem))
+
+            remaining_inflight = int(self._inflight_by_url.get(old_ep.url, 0))
+            drain_ms = round((time.perf_counter() - t_swap) * 1000.0, 2)
+            event = {
+                "ts_utc": utc_now_iso(),
+                "generation": new_gen,
+                "from_url": old_ep.url,
+                "from_label": old_ep.label,
+                "to_url": new_ep.url,
+                "to_label": new_ep.label,
+                "health_check": health_detail,
+                "inflight_on_old_at_swap": inflight_at_swap,
+                "remaining_inflight_after_drain": remaining_inflight,
+                "drained_cleanly": remaining_inflight == 0,
+                "drain_ms": drain_ms,
+            }
+            self.swap_history.append(event)
+            return event
 
     def record(self, rec: TrafficRecord) -> None:
         with self._lock:
@@ -370,6 +504,9 @@ class JITProxyState:
     def status_snapshot(self) -> dict[str, Any]:
         with self._lock:
             snap = list(self.records)
+            ep = self._upstream
+            inflight = dict(self._inflight_by_url)
+            swaps = list(self.swap_history)
         analysis = analyze_traffic_records(
             snap,
             source_path=str(self.output_jsonl),
@@ -380,17 +517,22 @@ class JITProxyState:
         return {
             "status": "ok",
             "started_utc": self.started_utc,
-            "upstream": self.upstream_url,
+            "upstream": ep.url,
+            "upstream_label": ep.label,
+            "generation": ep.generation,
+            "inflight_requests": inflight,
+            "swap_count": len(swaps),
+            "swap_history": swaps,
             "output_jsonl": str(self.output_jsonl),
             "redact_enabled": self.redact,
             "analysis": analysis.to_dict(),
         }
 
 
-def _open_upstream_conn(state: JITProxyState, timeout_s: float = 300.0) -> http.client.HTTPConnection:
-    if state.upstream_scheme == "https":
-        return http.client.HTTPSConnection(state.upstream_host, state.upstream_port, timeout=timeout_s)
-    return http.client.HTTPConnection(state.upstream_host, state.upstream_port, timeout=timeout_s)
+def _open_upstream_conn(endpoint: UpstreamEndpoint, timeout_s: float = 300.0) -> http.client.HTTPConnection:
+    if endpoint.scheme == "https":
+        return http.client.HTTPSConnection(endpoint.host, endpoint.port, timeout=timeout_s)
+    return http.client.HTTPConnection(endpoint.host, endpoint.port, timeout=timeout_s)
 
 
 def _forward_headers(raw_headers: Any) -> dict[str, str]:
@@ -459,18 +601,40 @@ def create_jit_proxy_server(
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(length) if length > 0 else b""
             path = urllib.parse.urlparse(self.path).path
+            if path == "/_gpudyno/swap":
+                self._handle_swap(body)
+                return
             if path in ("/v1/chat/completions", "/v1/completions"):
                 self._handle_completion(path, body)
                 return
             self._passthrough("POST", body)
 
+        def _handle_swap(self, body: bytes) -> None:
+            try:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                new_url = str(payload.get("upstream_url") or "").strip()
+                if not new_url:
+                    self._send_json(400, {"error": "missing_upstream_url"})
+                    return
+                event = state.swap_upstream(
+                    new_url,
+                    label=str(payload.get("label") or "green"),
+                    health_check=bool(payload.get("health_check", True)),
+                    health_timeout_s=float(payload.get("health_timeout_s", 5.0)),
+                    drain_timeout_s=float(payload.get("drain_timeout_s", 30.0)),
+                )
+                self._send_json(200, {"status": "swapped", "event": event})
+            except Exception as exc:
+                self._send_json(400, {"status": "swap_failed", "error": str(exc)})
+
         def _passthrough(self, method: str, body: bytes) -> None:
-            conn = _open_upstream_conn(state)
+            ep = state.acquire_upstream()
+            conn = _open_upstream_conn(ep)
             try:
                 hdrs = _forward_headers(self.headers)
                 if body:
                     hdrs["Content-Length"] = str(len(body))
-                upstream_path = f"{state.upstream_base_path}{self.path}"
+                upstream_path = f"{ep.base_path}{self.path}"
                 conn.request(method, upstream_path, body=body if body else None, headers=hdrs)
                 resp = conn.getresponse()
                 data = resp.read()
@@ -486,6 +650,7 @@ def create_jit_proxy_server(
                 self._send_json(502, {"error": f"upstream_error: {exc}"})
             finally:
                 conn.close()
+                state.release_upstream(ep)
 
         def _handle_completion(self, path: str, body: bytes) -> None:
             t0 = time.perf_counter()
@@ -500,11 +665,12 @@ def create_jit_proxy_server(
             messages, sys_hash, prefix_hash, group_key = _extract_messages_and_hashes(path, req_json)
             req_id = f"req_{uuid.uuid4().hex[:12]}"
 
-            conn = _open_upstream_conn(state)
+            ep = state.acquire_upstream()
+            conn = _open_upstream_conn(ep)
             try:
                 hdrs = _forward_headers(self.headers)
                 hdrs["Content-Length"] = str(len(body))
-                upstream_path = f"{state.upstream_base_path}{self.path}"
+                upstream_path = f"{ep.base_path}{self.path}"
                 conn.request("POST", upstream_path, body=body, headers=hdrs)
                 resp = conn.getresponse()
 
@@ -669,6 +835,7 @@ def create_jit_proxy_server(
                     pass
             finally:
                 conn.close()
+                state.release_upstream(ep)
 
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True

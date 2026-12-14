@@ -103,10 +103,7 @@ def remap_eagle3_draft_vocab(
         raise ValueError(
             f"target_lm_head_weight vocab {target_lm_head_weight.shape[0]} < draft config vocab_size {v_target}"
         )
-    if target_lm_head_weight.shape[1] != draft_model.config.hidden_size:
-        raise ValueError(
-            f"target_lm_head_weight hidden {target_lm_head_weight.shape[1]} != draft hidden {draft_model.config.hidden_size}"
-        )
+    same_hidden_dim = int(target_lm_head_weight.shape[1]) == int(draft_model.config.hidden_size)
 
     old_hot_ids = draft_model.hot_token_ids.detach().cpu().to(torch.long)
     old_hot_list = old_hot_ids.tolist()
@@ -233,17 +230,35 @@ def remap_eagle3_draft_vocab(
     if not bijection_ok:
         raise RuntimeError("Remapped d2t/t2d bijection invariant failed.")
 
-    # 5. Rebuild lm_head.weight preserving retained rows bit-for-bit and warm-starting promoted rows from target
+    # 5. Rebuild lm_head.weight preserving retained rows bit-for-bit and warm-starting promoted rows from target.
+    #    When draft_hidden != target_hidden (e.g. EAGLE3-LLaMA3.3-70B: 6144 vs 8192), fit a Ridge linear
+    #    projection W_proj: R^{H_target} -> R^{H_draft} across all existing shared vocab rows first.
     tgt_w_cpu = target_lm_head_weight.detach().cpu()
     promoted_t = torch.tensor(promoted, dtype=torch.long)
-    mean_tgt_norm = float(tgt_w_cpu[promoted_t].to(torch.float32).norm(dim=-1).mean().item())
+    if same_hidden_dim:
+        promoted_vecs = tgt_w_cpu[promoted_t].to(torch.float32)
+    else:
+        proj_dev = draft_model.lm_head.weight.device
+        t_shared = tgt_w_cpu[old_hot_ids].to(device=proj_dev, dtype=torch.float32)
+        d_shared = old_w_cpu.to(device=proj_dev, dtype=torch.float32)
+        h_tgt = int(t_shared.shape[1])
+        gram = t_shared.T @ t_shared
+        ridge = max(1e-3, float(gram.diagonal().mean().item()) * 1e-2)
+        gram.diagonal().add_(ridge)
+        rhs = t_shared.T @ d_shared
+        w_proj = torch.linalg.solve(gram, rhs)  # [H_target, H_draft]
+        promoted_vecs = (tgt_w_cpu[promoted_t].to(device=proj_dev, dtype=torch.float32) @ w_proj).cpu()
+        del t_shared, d_shared, gram, rhs, w_proj
+
+    mean_tgt_norm = float(promoted_vecs.norm(dim=-1).mean().item())
+    promoted_vec_map = {int(tid): promoted_vecs[idx] for idx, tid in enumerate(promoted)}
 
     new_w_cpu = torch.empty_like(old_w_cpu)
     for j_new, tid in enumerate(new_hot_list):
         if tid in old_tid_to_slot:
             new_w_cpu[j_new].copy_(old_w_cpu[old_tid_to_slot[tid]])
         else:
-            row_f = tgt_w_cpu[tid].to(torch.float32)
+            row_f = promoted_vec_map[int(tid)]
             if norm_match_lm_head:
                 rn = float(row_f.norm().item())
                 if rn > 1e-8 and draft_median_norm > 1e-8:
