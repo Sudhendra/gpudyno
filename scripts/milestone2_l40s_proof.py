@@ -51,8 +51,9 @@ from gpudyno.jit import (
     write_traffic_jsonl,
 )
 from gpudyno.jit.online_trainer import OnlineAdaptConfig, run_online_eagle3_adaptation
-from gpudyno.jit.schema import TrafficRecord, stable_text_hash, utc_now_iso
+from gpudyno.jit.schema import ArmMetrics, TrafficRecord, stable_text_hash, utc_now_iso
 from gpudyno.jit.verifier import (
+    SingleRequestResult,
     _call_openai_endpoint,
     _file_sha256,
     _summarize_arm,
@@ -423,8 +424,22 @@ def _eval_arm_on_suite(
     records: list[TrafficRecord],
     max_tokens: int,
     logs_dir: Path,
+    cache_dir: Path | None = None,
 ) -> tuple[list[Any], dict[str, Any], Any]:
     """Boot a fresh stock SGLang instance for `(arm, suite)` so `/metrics` spec_accept_length has ZERO cross-suite bleed."""
+    cache_path = (cache_dir / f"{arm_name}__{suite_name}.json") if cache_dir is not None else None
+    if cache_path is not None and cache_path.exists():
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        results = [SingleRequestResult(**r) for r in cached["results"]]
+        delta = cached["delta"]
+        arm_metrics = _summarize_arm(arm_name, cached["url"], results, delta, 1.09, 1.0, None)
+        print(
+            f"[eval][{suite_name}][{arm_name}] CACHED tok/s={arm_metrics.mean_tok_s:.2f} "
+            f"p50_tpot={arm_metrics.p50_tpot_ms:.2f}ms accept_len={arm_metrics.mean_accept_length}",
+            flush=True,
+        )
+        return results, delta, arm_metrics
+
     proc = None
     try:
         proc = _launch_sglang(
@@ -466,6 +481,19 @@ def _eval_arm_on_suite(
         m1 = scrape_endpoint_metrics(url)
         delta = extract_spec_metrics_delta(m0, m1)
         arm_metrics = _summarize_arm(arm_name, url, results, delta, 1.09, 1.0, None)
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "url": url,
+                        "delta": delta,
+                        "results": [r.__dict__ for r in results],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         print(
             f"[eval][{suite_name}][{arm_name}] DONE tok/s={arm_metrics.mean_tok_s:.2f} "
             f"p50_tpot={arm_metrics.p50_tpot_ms:.2f}ms accept_len={arm_metrics.mean_accept_length} "
@@ -533,6 +561,7 @@ def _build_signed_suite_receipt(
             "holdout": {
                 "path": str(holdout_path),
                 "sha256": _file_sha256(holdout_path),
+                "prompts_evaluated": len(stock_res),
                 "integrity_verified": True,
                 "note": "Zero group/schema overlap verified against split_manifest.json."
                 if split_manifest_path is not None
@@ -796,6 +825,7 @@ def main() -> None:
     }
 
     # Evaluate B0 (Stock) and B1 (Generic EAGLE-3) across all 3 suites
+    eval_cache_dir = work / "eval_cache"
     baselines: dict[str, dict[str, tuple[list[Any], Any]]] = {"stock": {}, "generic_eagle3": {}}
     for suite_name, recs in suite_records.items():
         s_res, _, s_arm = _eval_arm_on_suite(
@@ -807,6 +837,7 @@ def main() -> None:
             records=recs,
             max_tokens=args.max_tokens,
             logs_dir=logs_dir,
+            cache_dir=eval_cache_dir,
         )
         baselines["stock"][suite_name] = (s_res, s_arm)
 
@@ -819,6 +850,7 @@ def main() -> None:
             records=recs,
             max_tokens=args.max_tokens,
             logs_dir=logs_dir,
+            cache_dir=eval_cache_dir,
         )
         baselines["generic_eagle3"][suite_name] = (g_res, g_arm)
 
@@ -833,7 +865,7 @@ def main() -> None:
 
             # 5a. In-domain unseen holdout
             j_dom_res, _, j_dom_arm = _eval_arm_on_suite(
-                arm_name="jit_compiled",
+                arm_name=f"jit_{vname}",
                 suite_name=dom,
                 port=30002,
                 model_path=target_local,
@@ -841,6 +873,7 @@ def main() -> None:
                 records=suite_records[dom],
                 max_tokens=args.max_tokens,
                 logs_dir=logs_dir,
+                cache_dir=eval_cache_dir,
             )
             h_path, sm_path = suite_paths[dom]
             dom_receipt = _build_signed_suite_receipt(
@@ -862,14 +895,15 @@ def main() -> None:
 
             # 5b. Unseen General Chat OOD forgetting audit (MT-Bench)
             j_ood_res, _, j_ood_arm = _eval_arm_on_suite(
-                arm_name="jit_compiled",
-                suite_name=f"ood_for_{run_key}",
+                arm_name=f"jit_{run_key}",
+                suite_name="ood_general",
                 port=30002,
                 model_path=target_local,
                 draft_path=dpath,
                 records=suite_records["ood_general"],
                 max_tokens=args.max_tokens,
                 logs_dir=logs_dir,
+                cache_dir=eval_cache_dir,
             )
             ood_receipt = _build_signed_suite_receipt(
                 suite_name="ood_general",

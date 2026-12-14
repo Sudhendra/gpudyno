@@ -15,6 +15,7 @@ in minutes on 1 GPU using:
 from __future__ import annotations
 
 import copy
+import gc
 import hashlib
 import json
 import math
@@ -1043,4 +1044,10 @@ def run_online_eagle3_adaptation(
         config=cfg,
         device=dev,
     )
-    return adapter.fit_prepared(samples, out_dir=out_dir, progress_cb=progress_cb)
+    try:
+        return adapter.fit_prepared(samples, out_dir=out_dir, progress_cb=progress_cb)
+    finally:
+        del adapter, draft_model, embed_tokens
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
