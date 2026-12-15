@@ -4,6 +4,11 @@
   <a href="https://pypi.org/project/gpudyno/"><img src="https://img.shields.io/pypi/v/gpudyno?color=5ca8d8" alt="PyPI" height="20"></a>
   <a href="https://github.com/Sudhendra/gpudyno/actions/workflows/ci.yml"><img src="https://github.com/Sudhendra/gpudyno/actions/workflows/ci.yml/badge.svg" alt="CI" height="20"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 License" height="20"></a>
+  <a href="https://glama.ai/mcp/servers/Sudhendra/gpudyno"><img src="https://glama.ai/mcp/servers/Sudhendra/gpudyno/badges/score.svg" alt="Glama MCP Server" height="20"></a>
+  <a href="https://www.tensorblock.co/mcp/servers/github-sudhendra-gpudyno-cd36a051"><img src="https://mcp-index.tensorblock.co/v1/servers/github-sudhendra-gpudyno-cd36a051/badge.svg" alt="Indexed on TensorBlock MCP Index" height="20"></a>
+  <a href="https://mcpservers.org/servers/sudhendra/gpudyno"><img src="https://mcpservers.org/badge.svg" alt="Listed on mcpservers.org" height="20"></a>
+  <a href="https://mcptry.com/servers/io.github.Sudhendra/gpudyno"><img src="https://mcptry.com/badge/io.github.Sudhendra/gpudyno" alt="mcptry" height="20"></a>
+  <a href="https://serverdex.io/server/io-github-sudhendra-gpudyno?utm_source=badge"><img src="https://serverdex.io/brand/badge.svg" alt="Listed on Serverdex" height="20"></a>
 </p>
 
 **Zero-patch EAGLE-3 draft vocab remapping and single-GPU workload adaptation for stock SGLang.**
